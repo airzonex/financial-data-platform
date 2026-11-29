@@ -4,6 +4,7 @@ from collections.abc import Iterator
 from datetime import date
 from pathlib import Path
 from unittest.mock import Mock
+from uuid import uuid4
 
 import psycopg
 import pytest
@@ -15,10 +16,17 @@ from config import (
     TEST_DB_CONN_STR,
 )
 
+from financial_data.config import PIPELINE_NAME as APP_PIPELINE_NAME
 from financial_data.ingestion import CbrKeyrateIngestion, MoexRgbiIngestion
+from financial_data.jobs import build_dbt, finalize_pipeline
 from financial_data.metadata_repo import MetadataRepository
+from financial_data.runtime import RuntimeSettings
 from financial_data.sources import MoexPage
-from financial_data.staging import KeyrateStagingLoader, RgbiStagingLoader
+from financial_data.staging import (
+    KeyrateStagingLoader,
+    RgbiStagingLoader,
+    StagingMetrics,
+)
 from financial_data.storage import MinioStorage
 from financial_data.transformation import (
     DatasetRunFinalizer,
@@ -628,3 +636,183 @@ def test_rgbi_pipeline_end_to_end(
 
     assert status == 'success'
     assert finished_at is not None
+
+
+def test_finalization_allows_next_pipeline_build(
+    e2e_repository: MetadataRepository,
+    dbt_profiles_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = e2e_repository
+
+    monkeypatch.setenv("DBT_PROJECT_DIR", str(DBT_PROJECT_DIR))
+    monkeypatch.setenv("DBT_PROFILES_DIR", str(dbt_profiles_dir))
+
+    # only the settings object is mocked
+    # database operations and dbt execution are real
+    settings = Mock(spec=RuntimeSettings)
+    settings.database_conninfo.return_value = TEST_DB_CONN_STR
+
+    first = repo.get_or_create_pipeline_run(
+        APP_PIPELINE_NAME,
+        f"test-handoff-first-{uuid4()}",
+    )
+    second = repo.get_or_create_pipeline_run(
+        APP_PIPELINE_NAME,
+        f"test-handoff-second-{uuid4()}",
+    )
+
+    def prepare_staged_inputs(
+        pipeline_id: int,
+        first_day: int,
+    ) -> None:
+        for dataset_name in ("rgbi", "keyrate"):
+            dataset = repo.prepare_dataset_run(
+                pipeline_id,
+                dataset_name,
+            )
+
+            # seed the starting state for the transformation test
+            with psycopg.connect(TEST_DB_CONN_STR) as conn:
+                if dataset_name == "rgbi":
+                    conn.execute(
+                        """
+                        INSERT INTO stg.rgbi_history
+                            (run_id, trade_date, close, currency_id)
+                        VALUES
+                            (%s, %s, '100', 'RUB'),
+                            (%s, %s, '101', 'RUB')
+                        """,
+                        (
+                            dataset.run_id,
+                            date(2026, 1, first_day).isoformat(),
+                            dataset.run_id,
+                            date(2026, 1, first_day + 1).isoformat(),
+                        ),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        INSERT INTO stg.keyrate_history
+                            (run_id, trade_date, keyrate)
+                        VALUES
+                            (%s, %s, '16.00'),
+                            (%s, %s, '16.50')
+                        """,
+                        (
+                            dataset.run_id,
+                            date(2026, 1, first_day).strftime("%d.%m.%Y"),
+                            dataset.run_id,
+                            date(2026, 1, first_day + 1).strftime("%d.%m.%Y"),
+                        )
+                    )
+
+            ingestion_step = repo.start_pipeline_step(
+                pipeline_id,
+                f"ingestion_{dataset_name}",
+                "ingestion",
+            )
+            repo.finish_pipeline_step(
+                ingestion_step,
+                status="success",
+            )
+
+            staging_step = repo.start_pipeline_step(
+                pipeline_id,
+                f"staging_{dataset_name}",
+                "staging",
+            )
+            repo.add_staging_metrics(
+                StagingMetrics(
+                    run_id=dataset.run_id,
+                    records_loaded=2,
+                )
+            )
+            repo.finish_pipeline_step(
+                staging_step,
+                status="success",
+                records_out=2,
+            )
+
+    def read_pipeline_state(pipeline_id: int):
+        with psycopg.connect(TEST_DB_CONN_STR) as conn:
+            return conn.execute(
+                """
+                SELECT status, finished_at
+                FROM metadata.pipeline_runs
+                WHERE id = %s
+                """,
+                (pipeline_id,),
+            ).fetchone()
+
+    # A builds real models covering January 1-2
+    prepare_staged_inputs(first.pipeline_run_id, first_day=1)
+    build_dbt(first.pipeline_run_id, settings)
+
+    # B cannot build until A has finalized
+    with pytest.raises(ValueError, match="unfinalized dbt build"):
+        build_dbt(second.pipeline_run_id, settings)
+
+    with psycopg.connect(TEST_DB_CONN_STR) as conn:
+        claim_count = conn.execute(
+            """
+            SELECT COUNT(*)
+            FROM metadata.pipeline_steps
+            WHERE pipeline_run_id = %s
+              AND step_name = 'dbt_build'
+            """,
+            (second.pipeline_run_id,),
+        ).fetchone()
+
+    assert claim_count == (0,)
+
+    first_watermarks = finalize_pipeline(
+        first.pipeline_run_id,
+        settings,
+    )
+    assert first_watermarks == {
+        "rgbi": "2026-01-02",
+        "keyrate": "2026-01-02",
+    }
+
+    first_state = read_pipeline_state(first.pipeline_run_id)
+    assert first_state is not None
+    assert first_state[0] == "success"
+    assert first_state[1] is not None
+
+    with psycopg.connect(TEST_DB_CONN_STR) as conn:
+        datasets = conn.execute(
+            """
+            SELECT dataset, status, actual_max_date
+            FROM metadata.dataset_runs
+            WHERE pipeline_run_id = %s
+            ORDER BY dataset
+            """,
+            (first.pipeline_run_id,),
+        ).fetchall()
+
+    assert datasets == [
+        ("keyrate", "success", date(2026, 1, 2)),
+        ("rgbi", "success", date(2026, 1, 2)),
+    ]
+
+    # B now stages January 3-4 and successfully rebuilds the shared models
+    prepare_staged_inputs(second.pipeline_run_id, first_day=3)
+    build_dbt(second.pipeline_run_id, settings)
+
+    second_watermarks = finalize_pipeline(
+        second.pipeline_run_id,
+        settings,
+    )
+    assert second_watermarks == {
+        "rgbi": "2026-01-04",
+        "keyrate": "2026-01-04",
+    }
+
+    # A's repeat returns its saved watermarks even after B rebuilt models
+    assert finalize_pipeline(
+        first.pipeline_run_id,
+        settings,
+    ) == first_watermarks
+
+    assert read_pipeline_state(first.pipeline_run_id) == first_state
