@@ -35,8 +35,6 @@ from financial_data.transformation import (
 )
 from minio import Minio
 
-PIPELINE_NAME = 'financial_data_test'
-
 KEYRATE_DATASET = 'keyrate'
 RGBI_DATASET = 'rgbi'
 
@@ -217,7 +215,56 @@ financial_data:
     )
     return profiles_dir
 
-    
+
+def create_completed_companion_run(dataset_name: str) -> int:
+    with psycopg.connect(TEST_DB_CONN_STR) as conn:
+        row = conn.execute(
+            """
+            INSERT INTO metadata.pipeline_runs (
+                pipeline_name, status, finished_at
+            )
+            VALUES (%s, 'success', now())
+            RETURNING id
+            """,
+            (APP_PIPELINE_NAME,),
+        ).fetchone()
+        assert row is not None
+        pipeline_id = row[0]
+
+        max_date = (
+            date(2026, 1, 3)
+            if dataset_name == "rgbi"
+            else date(2025, 6, 3)
+        )
+
+        row = conn.execute(
+            """
+            INSERT INTO metadata.dataset_runs (
+                pipeline_run_id, dataset, requested_start,
+                status, actual_max_date, records_loaded
+            )
+            VALUES (%s, %s, %s, 'success', %s, 3)
+            RETURNING id
+            """,
+            (pipeline_id, dataset_name, max_date.replace(day=1), max_date),
+        ).fetchone()
+        assert row is not None
+        dataset_id = row[0]
+
+        conn.execute(
+            """
+            INSERT INTO metadata.pipeline_steps(
+                pipeline_run_id, step_name, step_type,
+                status, records_out, finished_at
+            )
+            VALUES (%s, %s, 'staging', 'success', 3, now())
+            """,
+            (pipeline_id, f"staging_{dataset_name}"),
+        )
+
+    return dataset_id
+
+
 def test_keyrate_pipeline_end_to_end(
     e2e_repository: MetadataRepository,
     e2e_cbr_client: Mock,
@@ -227,7 +274,7 @@ def test_keyrate_pipeline_end_to_end(
     """
     End to end keyrate pipeline happy path
     """
-    pipeline = e2e_repository.create_pipeline_run(PIPELINE_NAME)
+    pipeline = e2e_repository.create_pipeline_run(APP_PIPELINE_NAME)
 
     requested_start = e2e_repository.determine_date_start(KEYRATE_DATASET)
 
@@ -310,6 +357,8 @@ def test_keyrate_pipeline_end_to_end(
         (run_id, '03.01.2026', '17,00')
     ]
 
+    companion_run_id = create_completed_companion_run("rgbi")
+
     with psycopg.connect(TEST_DB_CONN_STR) as conn, conn.cursor() as cur:
         cur.executemany(
             """
@@ -321,9 +370,9 @@ def test_keyrate_pipeline_end_to_end(
                 VALUES (%s, %s, %s, %s)
                 """,
             [
-                (999999, '2026-01-01', '100', 'RUB'),
-                (999999, '2026-01-02', '101', 'RUB'),
-                (999999, '2026-01-03', '102', 'RUB'),
+                (companion_run_id, '2026-01-01', '100', 'RUB'),
+                (companion_run_id, '2026-01-02', '101', 'RUB'),
+                (companion_run_id, '2026-01-03', '102', 'RUB'),
             ]
         )
 
@@ -340,7 +389,11 @@ def test_keyrate_pipeline_end_to_end(
             '--project-dir',
             str(DBT_PROJECT_DIR),
             '--profiles-dir',
-            str(dbt_profiles_dir)
+            str(dbt_profiles_dir),
+            "--vars",
+            json.dumps({
+                "pipeline_run_id": pipeline.pipeline_run_id,
+            })
         ],
         check=True
     )
@@ -435,7 +488,7 @@ def test_rgbi_pipeline_end_to_end(
     """
     End to end rgbi pipeline happy path
     """
-    pipeline = e2e_repository.create_pipeline_run(PIPELINE_NAME)
+    pipeline = e2e_repository.create_pipeline_run(APP_PIPELINE_NAME)
 
     requested_start = e2e_repository.determine_date_start(RGBI_DATASET)
 
@@ -522,6 +575,8 @@ def test_rgbi_pipeline_end_to_end(
         (run_id, '2025-06-03', '102', 'RUB')
     ]
 
+    companion_run_id = create_completed_companion_run("keyrate")
+
     with psycopg.connect(TEST_DB_CONN_STR) as conn, conn.cursor() as cur:
         cur.executemany(
             """
@@ -532,9 +587,9 @@ def test_rgbi_pipeline_end_to_end(
                 VALUES (%s, %s, %s)
                 """,
             [
-                (999999, '01.06.2025', '16,00'),
-                (999999, '02.06.2025', '16,50'),
-                (999999, '03.06.2025', '17,00'),
+                (companion_run_id, '01.06.2025', '16,00'),
+                (companion_run_id, '02.06.2025', '16,50'),
+                (companion_run_id, '03.06.2025', '17,00'),
             ]
         )
 
@@ -551,7 +606,11 @@ def test_rgbi_pipeline_end_to_end(
             '--project-dir',
             str(DBT_PROJECT_DIR),
             '--profiles-dir',
-            str(dbt_profiles_dir)
+            str(dbt_profiles_dir),
+            "--vars",
+            json.dumps({
+                "pipeline_run_id": pipeline.pipeline_run_id,
+            }),
         ],
         check=True
     )
@@ -747,7 +806,37 @@ def test_finalization_allows_next_pipeline_build(
 
     # A builds real models covering January 1-2
     prepare_staged_inputs(first.pipeline_run_id, first_day=1)
+
+    unrelated = repo.get_or_create_pipeline_run(
+        APP_PIPELINE_NAME,
+        f"test-unrelated-staging-{uuid4()}",
+    )
+    prepare_staged_inputs(
+        unrelated.pipeline_run_id,
+        first_day=20,
+    )
+
     build_dbt(first.pipeline_run_id, settings)
+
+    with psycopg.connect(TEST_DB_CONN_STR) as conn:
+        model_ranges = conn.execute(
+            """
+            SELECT 'rgbi', MIN(trade_date), MAX(trade_date)
+            FROM int.rgbi_history
+
+            UNION ALL
+
+            SELECT 'keyrate', MIN(trade_date), MAX(trade_date)
+            FROM int.keyrate_history
+
+            ORDER BY 1
+            """
+        ).fetchall()
+
+    assert model_ranges == [
+        ("keyrate", date(2026, 1, 1), date(2026, 1, 2)),
+        ("rgbi", date(2026, 1, 1), date(2026, 1, 2)),
+    ]
 
     # B cannot build until A has finalized
     with pytest.raises(ValueError, match="unfinalized dbt build"):
@@ -799,6 +888,26 @@ def test_finalization_allows_next_pipeline_build(
     # B now stages January 3-4 and successfully rebuilds the shared models
     prepare_staged_inputs(second.pipeline_run_id, first_day=3)
     build_dbt(second.pipeline_run_id, settings)
+
+    with psycopg.connect(TEST_DB_CONN_STR) as conn:
+        model_counts = conn.execute(
+            """
+            SELECT 'rgbi', COUNT(*), MIN(trade_date), MAX(trade_date)
+            FROM int.rgbi_history
+
+            UNION ALL
+
+            SELECT 'keyrate', COUNT(*), MIN(trade_date), MAX(trade_date)
+            FROM int.keyrate_history
+
+            ORDER BY 1
+            """
+        ).fetchall()
+
+    assert model_counts == [
+        ('keyrate', 4, date(2026, 1, 1), date(2026, 1, 4)),
+        ('rgbi', 4, date(2026, 1, 1), date(2026, 1, 4)),
+    ]
 
     second_watermarks = finalize_pipeline(
         second.pipeline_run_id,

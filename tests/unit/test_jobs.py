@@ -1,3 +1,4 @@
+import json
 import subprocess
 import sys
 from datetime import date
@@ -195,6 +196,8 @@ def test_build_dbt_records_attempt_result(
                 str(tmp_path),
                 "--profiles-dir",
                 str(tmp_path),
+                "--vars",
+                json.dumps({"pipeline_run_id": 1}),
             ],
             check=True,
             stdout=sys.stderr,

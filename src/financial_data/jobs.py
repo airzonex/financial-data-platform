@@ -1,3 +1,4 @@
+import json
 import logging
 import os
 import subprocess
@@ -306,6 +307,8 @@ def _build_dbt_claimed(
                 str(project_dir),
                 "--profiles-dir",
                 str(profiles_dir),
+                "--vars",
+                json.dumps({"pipeline_run_id": pipeline_run_id}),
             ],
             check=True,
             stdout=sys.stderr,

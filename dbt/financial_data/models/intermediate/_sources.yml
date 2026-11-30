@@ -5,3 +5,11 @@ sources:
     tables:
       - name: rgbi_history
       - name: keyrate_history
+
+  - name: metadata
+    schema: metadata
+    description: "Pipeline execution metadata"
+    tables:
+      - name: pipeline_runs
+      - name: dataset_runs
+      - name: pipeline_steps
