@@ -46,6 +46,47 @@ def parse_pipeline_info(encoded_stdout: str) -> dict:
     return result
 
 
+@task(multiple_outputs=False)
+def parse_dataset_info(
+    encoded_stdout: str,
+    pipeline_info: dict,
+    expected_dataset: str,
+) -> dict:
+    stdout = base64.b64decode(
+        encoded_stdout,
+        validate=True,
+    ).decode("utf-8")
+
+    result = json.loads(stdout)
+
+    if not isinstance(result, dict):
+        raise TypeError("Expected a JSON object from prepare-dataset")
+
+    for field in ("pipeline_run_id", "dataset_run_id"):
+        value = result.get(field)
+
+        if type(value) is not int:
+            raise TypeError(f"Expected {field} as an integer")
+
+        if value <= 0:
+            raise ValueError(f"Expected a positive {field}")
+
+    if result["pipeline_run_id"] != pipeline_info["pipeline_run_id"]:
+        raise ValueError("Dataset belongs to different pipeline")
+
+    if result.get("dataset") != expected_dataset:
+        raise ValueError("Unexpected dataset in prepare-dataset response")
+
+    requested_start = result.get("requested_start")
+
+    if not isinstance(requested_start, str):
+        raise TypeError("Expected requested_start as a string")
+
+    date.fromisoformat(requested_start)
+
+    return result
+
+
 with DAG(
     dag_id="financial_data_ssh",
     description="Run the financial pipeline on the ETL server via SSH",
@@ -85,3 +126,36 @@ with DAG(
     )
 
     pipeline_info = parse_pipeline_info(start_run.output)
+
+    dataset_infos = {}
+
+    for dataset in ("rgbi", "keyrate"):
+        prepare_dataset = SSHOperator(
+            task_id=f"prepare_{dataset}",
+            ssh_conn_id="fdp_etl_ssh",
+            command=(
+                "/home/airat/fdp/bin/run-etl.sh "
+                "{{ params.etl_image_tag | shellquote }} "
+                "prepare-dataset --pipeline-run-id "
+                "{{ ti.xcom_pull(task_ids='parse_pipeline_info')"
+                "['pipeline_run_id'] | string | shellquote }} "
+                f"--dataset {dataset}"
+            ),
+            conn_timeout=10,
+            cmd_timeout=120,
+            execution_timeout=timedelta(minutes=3),
+            get_pty=False,
+            do_xcom_push=True,
+            retries=1,
+            retry_delay=timedelta(seconds=30),
+        )
+
+        pipeline_info >> prepare_dataset
+
+        dataset_infos[dataset] = parse_dataset_info.override(
+            task_id=f"parse_{dataset}_info",
+        )(
+            encoded_stdout=prepare_dataset.output,
+            pipeline_info=pipeline_info,
+            expected_dataset=dataset,
+        )
