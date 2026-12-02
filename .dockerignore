@@ -26,3 +26,6 @@ airflow/config
 **/logs
 
 .vscode
+
+.venv-airflow/
+requirements/airflow-dev.txt
