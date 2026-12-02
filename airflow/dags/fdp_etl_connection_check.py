@@ -1,9 +1,8 @@
 from datetime import timedelta
 
 import pendulum
-from airflow.sdk import DAG, Param
 from airflow.providers.ssh.operators.ssh import SSHOperator
-
+from airflow.sdk import DAG, Param
 
 with DAG(
     dag_id='fdp_etl_connection_check',
