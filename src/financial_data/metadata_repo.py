@@ -1076,8 +1076,8 @@ class MetadataRepository:
             if result.run_id != dataset_run_id:
                 raise ValueError("Staging result has an unexpected run ID")
 
-            if result.records_loaded <= 0:
-                raise ValueError("No staging rows loaded")
+            if result.records_loaded < 0:
+                raise ValueError("Staging row count cannot be negative")
 
             cur.execute(
                 """
@@ -1153,7 +1153,7 @@ class MetadataRepository:
 
         if (
             records_loaded is None
-            or records_loaded <= 0
+            or records_loaded < 0
             or records_loaded != records_out
         ):
             raise ValueError(

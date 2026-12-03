@@ -925,7 +925,11 @@ def test_ingestion_job_retries_failed_attempt() -> None:
 
 
 @pytest.mark.parametrize("fail_after_write", [False, True])
-def test_complete_staging_is_atomic(fail_after_write: bool) -> None:
+@pytest.mark.parametrize("row_count", [0, 1])
+def test_complete_staging_is_atomic(
+    fail_after_write: bool,
+    row_count: int,
+) -> None:
     repo = MetadataRepository(TEST_DB_CONN_STR)
     pipeline = repo.get_or_create_pipeline_run(
         APP_PIPELINE_NAME,
@@ -963,7 +967,11 @@ def test_complete_staging_is_atomic(fail_after_write: bool) -> None:
             prefix="test",
             db_conn_str=TEST_DB_CONN_STR,
         )
-        rows = [(dataset_id, "02.01.2026", "16.50")]
+        rows = (
+            [(dataset_id, "02.01.2026", "16.50")]
+            if row_count == 1
+            else []
+        )
 
         def write_rows(cur):
             result = loader.write_rows(cur, rows)
@@ -992,7 +1000,12 @@ def test_complete_staging_is_atomic(fail_after_write: bool) -> None:
                 dataset_id,
                 write_rows,
             )
-            assert result.records_loaded == 1
+            assert result == StagingMetrics(
+                run_id=dataset_id,
+                records_loaded=row_count,
+            )
+
+            assert repo.get_completed_staging(dataset_id) == result
 
         with psycopg.connect(TEST_DB_CONN_STR) as conn:
             stored_rows = conn.execute(
@@ -1020,8 +1033,13 @@ def test_complete_staging_is_atomic(fail_after_write: bool) -> None:
             assert stored_rows == [("01.01.2026", "16.00")]
             assert metadata == (None, "running", None)
         else:
-            assert stored_rows == [("02.01.2026", "16.50")]
-            assert metadata == (1, "success", 1)
+            expected_rows = [
+                (trade_date, keyrate)
+                for _, trade_date, keyrate in rows
+            ]
+
+            assert stored_rows == expected_rows
+            assert metadata == (row_count, "success", row_count)
 
     finally:
         with psycopg.connect(TEST_DB_CONN_STR) as conn:
