@@ -219,3 +219,47 @@ with DAG(
 
         ingestion_tasks[dataset] >> stage
         staging_tasks[dataset] = stage
+
+    pipeline_id_template = (
+        "{{ ti.xcom_pull(task_ids='parse_pipeline_info')"
+        "['pipeline_run_id'] | string | shellquote }}"
+    )
+
+    dbt_build = SSHOperator(
+        task_id="dbt_build",
+        ssh_conn_id="fdp_etl_ssh",
+        command=(
+            "/home/airat/fdp/bin/run-etl.sh "
+            "{{ params.etl_image_tag | shellquote }} "
+            "dbt-build --pipeline-run-id "
+            + pipeline_id_template
+        ),
+        conn_timeout=10,
+        cmd_timeout=600,
+        execution_timeout=timedelta(minutes=12),
+        get_pty=False,
+        do_xcom_push=False,
+        retries=1,
+        retry_delay=timedelta(minutes=1),
+    )
+
+    finalize = SSHOperator(
+        task_id="finalize",
+        ssh_conn_id="fdp_etl_ssh",
+        command=(
+            "/home/airat/fdp/bin/run-etl.sh "
+            "{{ params.etl_image_tag | shellquote }} "
+            "finalize --pipeline-run-id "
+            + pipeline_id_template
+        ),
+        conn_timeout=10,
+        cmd_timeout=600,
+        execution_timeout=timedelta(minutes=12),
+        get_pty=False,
+        do_xcom_push=False,
+        retries=1,
+        retry_delay=timedelta(minutes=1),
+    )
+
+    [staging_tasks["rgbi"], staging_tasks["keyrate"]] >> dbt_build
+    dbt_build >> finalize
