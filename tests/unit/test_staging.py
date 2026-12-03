@@ -3,7 +3,9 @@ from unittest.mock import Mock, patch
 
 import pytest
 
+from financial_data.sources import MoexPage
 from financial_data.staging import KeyrateStagingLoader, RgbiStagingLoader
+from financial_data.storage import MinioStorage
 
 RUN_ID = 123
 BUCKET = 'raw'
@@ -407,7 +409,7 @@ def test_rgbi_load_raises_when_no_needed_column(
     ):
         loader.load()
 
-def test_rgbi_load_raises_when_data_is_empty(
+def test_rgbi_load_rejects_empty_response_without_cursor(
     storage,
     db_connection
 ) -> None:
@@ -439,10 +441,12 @@ def test_rgbi_load_raises_when_data_is_empty(
     )
 
     with (
-        patch('financial_data.staging.psycopg.connect', return_value=conn),
-        pytest.raises(ValueError, match="history.data is empty")
+        patch("financial_data.staging.psycopg.connect", return_value=conn) as connect,
+        pytest.raises(KeyError, match="history.cursor")
     ):
         loader.load()
+
+        connect.assert_not_called()
 
 
 @pytest.mark.parametrize("trailing_slash", [False, True])
@@ -514,3 +518,55 @@ def test_staging_reads_only_the_requested_run(
     )
     assert metrics.run_id == 1
     assert metrics.records_loaded == 1
+
+
+@pytest.mark.parametrize(
+    ("object_count", "total", "expected_error"),
+    [
+        (1, 0, None),
+        (0, 0, FileNotFoundError),
+        (1, 1, ValueError),
+        (2, 0, ValueError),
+    ],
+    ids=[
+        "valid-empty-reponse",
+        "missing-objects",
+        "positive-total-with-empty-rows",
+        "multiple-empty-responses",
+    ],
+)
+def test_rgbi_staging_empty_response(
+    moex_page,
+    object_count: int,
+    total: int,
+    expected_error: type[Exception] | None,
+) -> None:
+    page: MoexPage = moex_page(
+        raw=b"",
+        index=0,
+        total=total,
+        page_size=100,
+    )
+    page.data["history"]["data"] = []
+
+    storage = Mock(spec=MinioStorage)
+    storage.list_objects.return_value = iter(
+        f"test/run_id=123/part-{number:04d}.json"
+        for number in range(object_count)
+    )
+    storage.get.return_value = json.dumps(page.data).encode("utf-8")
+
+    loader = RgbiStagingLoader(
+        run_id=123,
+        storage=storage,
+        bucket="raw",
+        prefix="test/run_id=123",
+        db_conn_str="unused",
+    )
+
+    if expected_error is None:
+        assert loader.read_rows() == []
+        storage.get.assert_called_once()
+    else:
+        with pytest.raises(expected_error):
+            loader.read_rows()

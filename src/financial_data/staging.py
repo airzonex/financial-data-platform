@@ -181,13 +181,17 @@ class RgbiStagingLoader:
 
     def read_rows(self) -> list[tuple[int, Any, Any, Any]]:
         rows: list[tuple[int, Any, Any, Any]] = []
+        objects_read = 0
+        empty_response_seen = False
 
         for object_name in self.storage.list_objects(
             bucket=self.bucket,
             prefix=f"{self.prefix.rstrip('/')}/"
         ):
-            if not object_name.endswith('.json'):
+            if not object_name.endswith(".json"):
                 continue
+
+            objects_read += 1
 
             raw_bytes = self.storage.get(
                 bucket=self.bucket,
@@ -195,26 +199,59 @@ class RgbiStagingLoader:
             )
 
             page = json.loads(raw_bytes)
+            columns = page["history"]["columns"]
+            data = page["history"]["data"]
 
-            columns = page['history']['columns']
-            data = page['history']['data']
+            if not isinstance(columns, list):
+                raise TypeError("Expected history.columns as a list")
+
+            if not isinstance(data, list):
+                raise TypeError("Expected history.data as a list")
 
             date_idx = columns.index(FLD_TRADE_DATE)
             close_idx = columns.index(FLD_CLOSE)
             currency_idx = columns.index(FLD_CURRENCY)
 
             if not data:
-                raise ValueError('history.data is empty')
-
-            rows.extend(
-                (
-                    self.run_id,
-                    row[date_idx],
-                    row[close_idx],
-                    row[currency_idx]
+                index, total, page_size = (
+                    page["history.cursor"]["data"][0]
                 )
-                for row in data
+
+                if any(
+                    type(value) is not int
+                    for value in (index, total, page_size)
+                ):
+                    raise TypeError("Expected integer MOEX cursor values")
+
+                if index != 0 or total != 0 or page_size <= 0:
+                    raise ValueError("Inconsistent empty MOEX response")
+
+                empty_response_seen = True
+                continue
+
+            for row in data:
+                if not isinstance(row, list):
+                    raise TypeError("Expected each MOEX row as a list")
+
+                if len(row) != len(columns):
+                    raise ValueError("MOEX row does not match its columns")
+
+                rows.append(
+                    (
+                        self.run_id,
+                        row[date_idx],
+                        row[close_idx],
+                        row[currency_idx]
+                    )
+                )
+
+        if objects_read == 0:
+            raise FileNotFoundError(
+                f"No JSON objects found under {self.bucket}/{self.prefix}"
             )
+
+        if empty_response_seen and objects_read != 1:
+            raise ValueError("An empty MOEX response must be the only JSON object")
 
         return rows
 
