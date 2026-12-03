@@ -358,7 +358,7 @@ def build_dbt(
 def finalize_pipeline(
     pipeline_run_id: int,
     settings: RuntimeSettings,
-) -> dict[str, str]:
+) -> dict[str, str | None]:
     connection_str = settings.database_conninfo()
     repository = MetadataRepository(connection_str)
 
@@ -373,6 +373,10 @@ def finalize_pipeline(
     )
 
     return {
-        dataset: watermark.isoformat()
+        dataset: (
+            watermark.isoformat()
+            if watermark is not None
+            else None
+        )
         for dataset, watermark in watermarks.items()
     }

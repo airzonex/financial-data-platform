@@ -1833,3 +1833,151 @@ def test_dbt_readiness_checks_staging_metrics(
     else:
         with pytest.raises(ValueError, match=expected_error):
             repo.require_ready_for_dbt(pipeline_id)
+
+
+@pytest.mark.parametrize(
+    "previous_date",
+    [None, date(2026, 11, 30)],
+    ids=["no-previous-watermark", "existing-watermark"],
+)
+def test_finalize_empty_pipeline_preserves_watermarks(
+    previous_date: date | None,
+) -> None:
+    repo = MetadataRepository(TEST_DB_CONN_STR)
+
+    def seed_successful_history(watermark: date) -> None:
+        previous = repo.get_or_create_pipeline_run(
+            APP_PIPELINE_NAME,
+            f"test-empty-history-{uuid4()}",
+        )
+
+        for dataset_name in ("rgbi", "keyrate"):
+            dataset = repo.prepare_dataset_run(
+                previous.pipeline_run_id,
+                dataset_name,
+            )
+
+            with psycopg.connect(TEST_DB_CONN_STR) as conn:
+                conn.execute(
+                    """
+                    UPDATE metadata.dataset_runs
+                    SET status = 'success',
+                        records_loaded = 1,
+                        actual_max_date = %s
+                    WHERE id = %s
+                    """,
+                    (watermark, dataset.run_id),
+                )
+
+        with psycopg.connect(TEST_DB_CONN_STR) as conn:
+            conn.execute(
+                """
+                UPDATE metadata.pipeline_runs
+                SET status = 'success',
+                    finished_at = now()
+                WHERE id = %s
+                """,
+                (previous.pipeline_run_id,),
+            )
+
+    if previous_date is not None:
+        seed_successful_history(previous_date)
+
+    pipeline = repo.get_or_create_pipeline_run(
+        APP_PIPELINE_NAME,
+        f"test-empty-finalize-{uuid4()}",
+    )
+    pipeline_id = pipeline.pipeline_run_id
+
+    requested_starts = {}
+
+    for dataset_name in ("rgbi", "keyrate"):
+        dataset = repo.prepare_dataset_run(
+            pipeline_id,
+            dataset_name,
+        )
+        requested_starts[dataset_name] = dataset.requested_start
+
+        repo.add_staging_metrics(
+            StagingMetrics(
+                run_id=dataset.run_id,
+                records_loaded=0,
+            )
+        )
+
+    # seed completed steps to isolate finalization behavior
+    for step_name, step_type in (
+        ("ingestion_rgbi", "ingestion"),
+        ("ingestion_keyrate", "ingestion"),
+        ("staging_rgbi", "staging"),
+        ("staging_keyrate", "staging"),
+        ("dbt_build", "transformation"),
+    ):
+        claim = repo.claim_pipeline_step(
+            pipeline_id,
+            step_name,
+            step_type,
+        )
+        assert claim.attempt_id is not None
+
+        repo.finish_claimed_step(
+            step_id=claim.step_id,
+            attempt_id=claim.attempt_id,
+            status="success",
+            records_out=0,
+        )
+
+    expected = {
+        "rgbi": previous_date,
+        "keyrate": previous_date,
+    }
+
+    assert repo.finalize_successful_pipeline(pipeline_id) == expected
+
+    with psycopg.connect(TEST_DB_CONN_STR) as conn:
+        original_pipeline = conn.execute(
+            """
+            SELECT status, finished_at
+            FROM metadata.pipeline_runs
+            WHERE id = %s
+            """,
+            (pipeline_id,),
+        ).fetchone()
+
+        datasets = conn.execute(
+            """
+            SELECT dataset, status, records_loaded, actual_max_date
+            FROM metadata.dataset_runs
+            WHERE pipeline_run_id = %s
+            ORDER BY dataset
+            """,
+            (pipeline_id,),
+        ).fetchall()
+
+    assert original_pipeline is not None
+    assert original_pipeline[0] == "success"
+    assert original_pipeline[1] is not None
+    assert datasets == [
+        ("keyrate", "success", 0, previous_date),
+        ("rgbi", "success", 0, previous_date),
+    ]
+
+    for dataset_name, requested_start in requested_starts.items():
+        assert repo.determine_date_start(dataset_name) == requested_start
+
+    # later history must not change this completed run's saved result
+    seed_successful_history(date(2026, 12, 10))
+
+    assert repo.finalize_successful_pipeline(pipeline_id) == expected
+
+    with psycopg.connect(TEST_DB_CONN_STR) as conn:
+        repeated_pipeline = conn.execute(
+            """
+            SELECT status, finished_at
+            FROM metadata.pipeline_runs
+            WHERE id = %s
+            """,
+            (pipeline_id,),
+        ).fetchone()
+
+    assert repeated_pipeline == original_pipeline

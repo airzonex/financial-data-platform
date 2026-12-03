@@ -551,7 +551,7 @@ class MetadataRepository:
     def finalize_successful_pipeline(
         self,
         pipeline_run_id: int,
-    ) -> dict[str, date]:
+    ) -> dict[str, date | None]:
         watermark_queries = {
             RGBI_DATASET: """
                 SELECT MAX(trade_date)
@@ -624,7 +624,7 @@ class MetadataRepository:
 
             cur.execute(
                 """
-                SELECT id, dataset, status, actual_max_date
+                SELECT id, dataset, status, actual_max_date, records_loaded
                 FROM metadata.dataset_runs
                 WHERE pipeline_run_id = %s
                 ORDER BY id
@@ -643,24 +643,73 @@ class MetadataRepository:
                     "Expected exactly one run for each dataset"
                 )
 
-            watermarks: dict[str, date] = {}
+            watermarks: dict[str, date | None] = {}
 
-            # a retry after a successful commit returns persistent results
+            for _, dataset, _, _, records_loaded in datasets:
+                if records_loaded is None or records_loaded < 0:
+                    raise ValueError(
+                        f"Invalid staging count for dataset {dataset}"
+                    )
+
+            # return the results saved by the original finalization
             if pipeline_status == "success":
-                for _, dataset, status, actual_max_date in datasets:
-                    if status != "success" or actual_max_date is None:
-                        raise ValueError(
-                            "Completed pipeline has inconsistent dataset metadata"
+                for (
+                    _,
+                    dataset,
+                    status,
+                    actual_max_date,
+                    records_loaded,
+                ) in datasets:
+                    if (
+                        status != "success"
+                        or (
+                            records_loaded > 0
+                            and actual_max_date is None
                         )
+                    ):
+                        raise ValueError(
+                            "Completed pipeline has inconsistent "
+                            "dataset metadata"
+                        )
+
                     watermarks[dataset] = actual_max_date
 
                 return watermarks
 
-            for run_id, dataset, status, _ in datasets:
+            for (
+                run_id,
+                dataset,
+                status,
+                _,
+                records_loaded,
+            ) in datasets:
                 if status != "running":
                     raise ValueError(
                         f"Dataset run {run_id} is not running"
                     )
+
+                if records_loaded == 0:
+                    cur.execute(
+                        """
+                        SELECT MAX(d.actual_max_date)
+                        FROM metadata.dataset_runs d
+                        JOIN metadata.pipeline_runs p
+                          ON p.id = d.pipeline_run_id
+                        WHERE d.dataset = %s
+                          AND d.status = 'success'
+                          AND p.pipeline_name = %s
+                          AND p.status = 'success'
+                          AND p.id <> %s
+                        """,
+                        (dataset, PIPELINE_NAME, pipeline_run_id),
+                    )
+
+                    previous = cur.fetchone()
+
+                    watermarks[dataset] = (
+                        previous[0] if previous is not None else None
+                    )
+                    continue
 
                 cur.execute(watermark_queries[dataset], (run_id,))
                 row = cur.fetchone()
@@ -673,7 +722,7 @@ class MetadataRepository:
                 watermarks[dataset] = row[0]
 
             # both watermarks have been validated before updating anything
-            for run_id, dataset, _, _ in datasets:
+            for run_id, dataset, _, _, _ in datasets:
                 cur.execute(
                     """
                     UPDATE metadata.dataset_runs
