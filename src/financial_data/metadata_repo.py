@@ -501,7 +501,8 @@ class MetadataRepository:
                 SELECT d.dataset,
                        d.status,
                        d.records_loaded,
-                       s.status
+                       s.status,
+                       s.records_out
                 FROM metadata.dataset_runs d
                 LEFT JOIN metadata.pipeline_steps s
                   ON d.pipeline_run_id = s.pipeline_run_id
@@ -520,7 +521,13 @@ class MetadataRepository:
                 "Expected exactly one RGBI and one KEYRATE dataset run"
             )
 
-        for dataset, dataset_status, records_loaded, staging_status in rows:
+        for (
+            dataset,
+            dataset_status,
+            records_loaded,
+            staging_status,
+            records_out,
+         ) in rows:
             if dataset_status != "running":
                 raise ValueError(
                     f"Dataset {dataset} is not running"
@@ -531,9 +538,13 @@ class MetadataRepository:
                     f"Dataset {dataset} staging status is {staging_status}, it must be success"
                 )
 
-            if records_loaded is None or records_loaded <= 0:
+            if (
+                records_loaded is None
+                or records_loaded < 0
+                or records_loaded != records_out
+            ):
                 raise ValueError(
-                    f"No staging rows recorded for dataset {dataset}"
+                    f"Inconsistent staging metrics for dataset {dataset}"
                 )
 
 

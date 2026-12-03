@@ -1760,3 +1760,76 @@ def test_build_dbt_retries_and_reuses_completed_result(
                 "DELETE FROM metadata.pipeline_runs WHERE id = %s",
                 (pipeline_id,),
             )
+
+
+@pytest.mark.parametrize(
+    (
+        "records_loaded",
+        "records_out",
+        "staging_status",
+        "expected_error",
+    ),
+    [
+        (0, 0, "success", None),
+        (2, 2, "success", None),
+        (None, 0, "success", "Inconsistent staging metrics"),
+        (-1, -1, "success", "Inconsistent staging metrics"),
+        (0, 1, "success", "Inconsistent staging metrics"),
+        (0, None, "success", "Inconsistent staging metrics"),
+        (0, 0, "error", "must be success"),
+        (0, 0, "running", "must be success"),
+    ],
+)
+def test_dbt_readiness_checks_staging_metrics(
+    records_loaded: int | None,
+    records_out: int | None,
+    staging_status: str,
+    expected_error: str | None,
+) -> None:
+    repo = MetadataRepository(TEST_DB_CONN_STR)
+
+    pipeline = repo.get_or_create_pipeline_run(
+        APP_PIPELINE_NAME,
+        f"test-dbt-readiness-{uuid4()}",
+    )
+    pipeline_id = pipeline.pipeline_run_id
+
+    for dataset_name in ("rgbi", "keyrate"):
+        dataset = repo.prepare_dataset_run(
+            pipeline_id,
+            dataset_name,
+        )
+
+        claim = repo.claim_pipeline_step(
+            pipeline_run_id=pipeline_id,
+            step_name=f"staging_{dataset_name}",
+            step_type="staging",
+        )
+
+        # create metadata states directly, including invalid ones,
+        # to test the readiness guard independently
+        with psycopg.connect(TEST_DB_CONN_STR) as conn:
+            conn.execute(
+                """
+                UPDATE metadata.dataset_runs
+                SET records_loaded = %s
+                WHERE id = %s
+                """,
+                (records_loaded, dataset.run_id),
+            )
+
+            conn.execute(
+                """
+                UPDATE metadata.pipeline_steps
+                SET status = %s,
+                    records_out = %s
+                WHERE id = %s
+                """,
+                (staging_status, records_out, claim.step_id),
+            )
+
+    if expected_error is None:
+        repo.require_ready_for_dbt(pipeline_id)
+    else:
+        with pytest.raises(ValueError, match=expected_error):
+            repo.require_ready_for_dbt(pipeline_id)
