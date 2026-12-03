@@ -71,13 +71,23 @@ def moex_page():
         total: int,
         page_size: int
     ) -> MoexPage:
+        row_count = min(page_size, max(total - index, 0))
+
         return MoexPage(
             raw=raw,
             data={
+                "history": {
+                    "columns": ["TRADEDATE", "CLOSE", "CURRENCYID"],
+                    "data": [
+                        ["2026-09-11", 100.0, "RUB"]
+                        for _ in range(row_count)
+                    ],
+                },
                 "history.cursor": {
+                    "columns": ["INDEX", "TOTAL", "PAGESIZE"],
                     "data": [[index, total, page_size]]
-                }
-            }
+                },
+            },
         )
 
     return factory

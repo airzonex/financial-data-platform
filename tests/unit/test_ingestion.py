@@ -24,7 +24,6 @@ import pytest
 from financial_data.ingestion import (
     CbrKeyrateIngestion,
     IngestionMetrics,
-    MoexPage,
     MoexRgbiIngestion,
 )
 from financial_data.sources import MoexClient
@@ -107,18 +106,16 @@ def test_cbr_ingestion_propagates_client_error(
     
 def test_moex_ingestion_saves_single_page(
     moex_client,
-    storage
+    storage,
+    moex_page,
 ) -> None:
     raw = b'{"history": "..."}'
 
-    page = MoexPage(
+    page = moex_page(
         raw=raw,
-        data={"history.cursor": {
-            "data": [
-                [0, 50, 100]
-            ]
-        }
-        }
+        index=0,
+        total=50,
+        page_size=100,
     )
 
     moex_client.fetch_rgbi_page.return_value = page
@@ -235,35 +232,6 @@ def test_moex_ingestion_paginates_and_saves_all_pages(
 
     assert result.objects_saved == 3
 
-def test_moex_ingestion_does_not_save_empty_result(
-    moex_client,
-    moex_page,
-    storage
-) -> None:
-    page = moex_page(
-        raw=b'page',
-        index=0,
-        total=0,
-        page_size=100
-    )
-
-    moex_client.fetch_rgbi_page.return_value = page
-
-    ingestion = MoexRgbiIngestion(
-        client=moex_client,
-        storage=storage,
-        bucket=BUCKET
-    )
-
-    result = ingestion.run(
-        run_id=RUN_ID,
-        run_date=RUN_DATE
-    )
-
-    moex_client.fetch_rgbi_page.assert_called_once_with(start=0)
-    storage.put.assert_not_called()
-
-    assert result.objects_saved == 0
 
 def test_moex_ingestion_rejects_invalid_page_size(
     moex_client,
@@ -285,7 +253,7 @@ def test_moex_ingestion_rejects_invalid_page_size(
         bucket=BUCKET
     )
 
-    with pytest.raises(ValueError, match='Invalid page size received from MOEX: 0'):
+    with pytest.raises(ValueError, match='MOEX page size must be positive'):
         ingestion.run(
             run_id=RUN_ID,
             run_date=RUN_DATE
@@ -314,25 +282,21 @@ def test_moex_ingestion_propagates_client_error(
     storage.put.assert_not_called()
 
 
-def test_rgbi_retry_uses_a_separate_raw_prefix() -> None:
+def test_rgbi_retry_uses_a_separate_raw_prefix(moex_page) -> None:
     client = Mock(spec=MoexClient)
     storage = Mock(spec=MinioStorage)
 
-    first_page = MoexPage(
+    first_page = moex_page(
         raw=b"first-attempt-page",
-        data={
-            "history.cursor": {
-                "data": [[0, 200, 100]],
-            }
-        },
+        index=0,
+        total=200,
+        page_size=100,
     )
-    retry_page = MoexPage(
+    retry_page = moex_page(
         raw=b"retry-page",
-        data={
-            "history.cursor": {
-                "data": [[0, 100, 100]],
-            }
-        },
+        index=0,
+        total=100,
+        page_size=100,
     )
 
     # first attempt saves a page, then fails
@@ -376,3 +340,74 @@ def test_rgbi_retry_uses_a_separate_raw_prefix() -> None:
     assert retry_key.startswith(f"{result.objects_prefix}/")
     assert not first_key.startswith(f"{result.objects_prefix}/")
     assert result.objects_saved == 1
+
+
+def test_empty_moex_response_is_saved(moex_page) -> None:
+    client = Mock(spec=MoexClient)
+    storage = Mock(spec=MinioStorage)
+    page = moex_page(
+        raw=b"empty",
+        index=0,
+        total=0,
+        page_size=100,
+    )
+    client.fetch_rgbi_page.return_value = page
+
+    ingestion = MoexRgbiIngestion(
+        client=client,
+        storage=storage,
+        bucket="raw",
+    )
+
+    result = ingestion.run(
+        run_id=6,
+        run_date=date(2026, 12, 3),
+    )
+
+    assert result.objects_saved == 1
+    client.fetch_rgbi_page.assert_called_once_with(start=0)
+    storage.put.assert_called_once_with(
+        bucket="raw",
+        object_name=f"{result.objects_prefix}/part-0000.json",
+        data=page.raw,
+        content_type="application/json",
+    )
+
+
+@pytest.mark.parametrize(
+    ("rows", "total"),
+    [
+        ([], 1),
+        ([["2026-12-03", 111.00, "RUB"]], 0),
+    ],
+)
+def test_inconsistent_moex_response_is_rejected(
+    rows: list,
+    total: int,
+    moex_page,
+) -> None:
+    client = Mock(spec=MoexClient)
+    storage = Mock(spec=MinioStorage)
+
+    page = moex_page(
+        raw=b"page",
+        index=0,
+        total=total,
+        page_size=100,
+    )
+    page.data["history"]["data"] = rows
+    client.fetch_rgbi_page.return_value = page
+
+    ingestion = MoexRgbiIngestion(
+        client=client,
+        storage=storage,
+        bucket="raw",
+    )
+
+    with pytest.raises(ValueError):
+        ingestion.run(
+            run_id=6,
+            run_date=date(2026, 12, 3),
+        )
+
+    storage.put.assert_not_called()
