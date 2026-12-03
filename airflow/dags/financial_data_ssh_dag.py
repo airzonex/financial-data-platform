@@ -159,3 +159,33 @@ with DAG(
             pipeline_info=pipeline_info,
             expected_dataset=dataset,
         )
+
+    ingestion_tasks = {}
+
+    for dataset in ("rgbi", "keyrate"):
+        dataset_id_template = (
+            "{{ ti.xcom_pull(task_ids='parse_"
+            + dataset
+            + "_info')['dataset_run_id'] | string | shellquote }}"
+        )
+
+        ingest = SSHOperator(
+            task_id=f"ingest_{dataset}",
+            ssh_conn_id="fdp_etl_ssh",
+            command=(
+                "/home/airat/fdp/bin/run-etl.sh "
+                "{{ params.etl_image_tag | shellquote }} "
+                "ingest --dataset-run-id "
+                + dataset_id_template
+            ),
+            conn_timeout=10,
+            cmd_timeout=600,
+            execution_timeout=timedelta(minutes=12),
+            get_pty=False,
+            do_xcom_push=False,
+            retries=1,
+            retry_delay=timedelta(minutes=1),
+        )
+
+        dataset_infos[dataset] >> ingest
+        ingestion_tasks[dataset] = ingest
