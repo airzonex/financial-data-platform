@@ -1,7 +1,7 @@
 import json
 import subprocess
 from collections.abc import Iterator
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from unittest.mock import Mock, patch
 from uuid import uuid4
@@ -932,11 +932,17 @@ def test_finalization_allows_next_pipeline_build(
     assert read_pipeline_state(first.pipeline_run_id) == first_state
 
 
-def test_empty_rgbi_preserves_history_and_watermark(
+@pytest.mark.parametrize(
+    "empty_dataset",
+    ["rgbi", "keyrate"],
+    ids=["empty-rgbi", "older-keyrate-response"],
+)
+def test_empty_dataset_preserves_history_and_watermark(
     e2e_repository: MetadataRepository,
     e2e_storage: MinioStorage,
     dbt_profiles_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
+    empty_dataset: str,
 ) -> None:
     repo = e2e_repository
 
@@ -958,6 +964,7 @@ def test_empty_rgbi_preserves_history_and_watermark(
         pipeline_id: int,
         rgbi_rows: list,
         keyrate_rows: list[tuple[str, str]],
+        expected_counts: dict[str, int],
     ) -> dict[str, int]:
         payload = {
             "history": {
@@ -995,10 +1002,7 @@ def test_empty_rgbi_preserves_history_and_watermark(
             moex_client.return_value.fetch_rgbi_page.return_value = page
             cbr_client.return_value.fetch_cbr_page.return_value = html
 
-            for dataset_name, expected_count in (
-                ("rgbi", len(rgbi_rows)),
-                ("keyrate", len(keyrate_rows)),
-            ):
+            for dataset_name, expected_count in expected_counts.items():
                 dataset = repo.prepare_dataset_run(
                     pipeline_id,
                     dataset_name,
@@ -1021,7 +1025,7 @@ def test_empty_rgbi_preserves_history_and_watermark(
     # First run establishes real history for both datasets.
     first = repo.get_or_create_pipeline_run(
         APP_PIPELINE_NAME,
-        f"test-empty-rgbi-initial-{uuid4()}",
+        f"test-empty-{empty_dataset}-initial-{uuid4()}",
     )
 
     first_ids = run_inputs(
@@ -1034,6 +1038,7 @@ def test_empty_rgbi_preserves_history_and_watermark(
             ("01.01.2026", "16.00"),
             ("02.01.2026", "16.50"),
         ],
+        expected_counts={"rgbi": 2, "keyrate": 2},
     )
 
     build_dbt(first.pipeline_run_id, settings)
@@ -1043,17 +1048,36 @@ def test_empty_rgbi_preserves_history_and_watermark(
         "keyrate": "2026-01-02",
     }
 
-    # Second run has no new RGBI rows, but adds a key-rate row.
+    # one dataset advances; the other has no eligible new rows
     second = repo.get_or_create_pipeline_run(
         APP_PIPELINE_NAME,
-        f"test-empty-rgbi-next-{uuid4()}",
+        f"test-empty-{empty_dataset}-next-{uuid4()}",
     )
+
+    expected_counts = {
+        "rgbi": 0 if empty_dataset == "rgbi" else 1,
+        "keyrate": 0 if empty_dataset == "keyrate" else 1,
+    }
 
     second_ids = run_inputs(
         second.pipeline_run_id,
-        rgbi_rows=[],
-        keyrate_rows=[("03.01.2026", "17.00")],
+        rgbi_rows=(
+            []
+            if empty_dataset == "rgbi"
+            else [["2026-01-03", 102, "RUB"]]
+        ),
+        keyrate_rows=(
+            [("02.01.2026", "16.50")]
+            if empty_dataset == "keyrate"
+            else [("03.01.2026", "17.00")]
+        ),
+        expected_counts=expected_counts,
     )
+
+    expected_dates = {
+        "rgbi": date(2026, 1, 2 + expected_counts["rgbi"]),
+        "keyrate": date(2026, 1, 2 + expected_counts["keyrate"]),
+    }
 
     build_dbt(second.pipeline_run_id, settings)
 
@@ -1066,12 +1090,13 @@ def test_empty_rgbi_preserves_history_and_watermark(
             """
         ).fetchall()
 
-        keyrate_range = conn.execute(
+        keyrate_history = conn.execute(
             """
-            SELECT COUNT(*), MIN(trade_date), MAX(trade_date)
+            SELECT trade_date, keyrate, source_run_id
             FROM int.keyrate_history
+            ORDER BY trade_date
             """
-        ).fetchone()
+        ).fetchall()
 
         mart_range = conn.execute(
             """
@@ -1080,30 +1105,51 @@ def test_empty_rgbi_preserves_history_and_watermark(
             """
         ).fetchone()
 
-        empty_staging_count = conn.execute(
+        staging_counts = conn.execute(
             """
-            SELECT COUNT(*)
+            SELECT 'rgbi', COUNT(*)
             FROM stg.rgbi_history
             WHERE run_id = %s
-            """,
-            (second_ids["rgbi"],),
-        ).fetchone()
 
-    assert rgbi_history == [
+            UNION ALL
+
+            SELECT 'keyrate', COUNT(*)
+            FROM stg.keyrate_history
+            WHERE run_id = %s
+            """,
+            (second_ids["rgbi"], second_ids["keyrate"]),
+        ).fetchall()
+
+    expected_rgbi_history = [
         (date(2026, 1, 1), 100, first_ids["rgbi"]),
         (date(2026, 1, 2), 101, first_ids["rgbi"]),
     ]
-    assert keyrate_range == (
-        3, date(2026, 1, 1), date(2026, 1, 3)
-    )
+    expected_keyrate_history = [
+        (date(2026, 1, 1), 16, first_ids["keyrate"]),
+        (date(2026, 1, 2), 16.5, first_ids["keyrate"]),
+    ]
+
+    if expected_counts["rgbi"]:
+        expected_rgbi_history.append(
+            (date(2026, 1, 3), 102, second_ids["rgbi"]),
+        )
+
+    if expected_counts["keyrate"]:
+        expected_keyrate_history.append(
+            (date(2026, 1, 3), 17, second_ids["keyrate"]),
+        )
+
+    assert rgbi_history == expected_rgbi_history
+    assert keyrate_history == expected_keyrate_history
+
     assert mart_range == (
         2, date(2026, 1, 1), date(2026, 1, 2)
     )
-    assert empty_staging_count == (0,)
+    assert dict(staging_counts) == expected_counts
 
     expected_watermarks = {
-        "rgbi": "2026-01-02",
-        "keyrate": "2026-01-03",
+        dataset: watermark.isoformat()
+        for dataset, watermark in expected_dates.items()
     }
 
     assert finalize_pipeline(
@@ -1132,8 +1178,13 @@ def test_empty_rgbi_preserves_history_and_watermark(
         ).fetchone()
 
     assert dataset_states == [
-        ("keyrate", "success", 1, date(2026, 1, 3)),
-        ("rgbi", "success", 0, date(2026, 1, 2)),
+        (
+            dataset,
+            "success",
+            expected_counts[dataset],
+            expected_dates[dataset],
+        )
+        for dataset in ("keyrate", "rgbi")
     ]
     assert original_state is not None
     assert original_state[0] == "success"
@@ -1159,7 +1210,7 @@ def test_empty_rgbi_preserves_history_and_watermark(
     # Verify the actual preparation path for the next pipeline.
     third = repo.get_or_create_pipeline_run(
         APP_PIPELINE_NAME,
-        f"test-empty-rgbi-following-{uuid4()}",
+        f"test-empty-{empty_dataset}-following-{uuid4()}",
     )
 
     next_rgbi = repo.prepare_dataset_run(
@@ -1171,5 +1222,9 @@ def test_empty_rgbi_preserves_history_and_watermark(
         "keyrate",
     )
 
-    assert next_rgbi.requested_start == date(2026, 1, 3)
-    assert next_keyrate.requested_start == date(2026, 1, 4)
+    assert next_rgbi.requested_start == (
+        expected_dates["rgbi"] + timedelta(days=1)
+    )
+    assert next_keyrate.requested_start == (
+        expected_dates["keyrate"] + timedelta(days=1)
+    )
