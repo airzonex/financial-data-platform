@@ -934,8 +934,12 @@ def test_finalization_allows_next_pipeline_build(
 
 @pytest.mark.parametrize(
     "empty_dataset",
-    ["rgbi", "keyrate"],
-    ids=["empty-rgbi", "older-keyrate-response"],
+    ["rgbi", "keyrate", "both"],
+    ids=[
+        "empty-rgbi",
+        "older-keyrate-response",
+        "both-datasets-empty",
+    ],
 )
 def test_empty_dataset_preserves_history_and_watermark(
     e2e_repository: MetadataRepository,
@@ -1048,27 +1052,27 @@ def test_empty_dataset_preserves_history_and_watermark(
         "keyrate": "2026-01-02",
     }
 
-    # one dataset advances; the other has no eligible new rows
+    # one or both datasets have no eligible new rows
     second = repo.get_or_create_pipeline_run(
         APP_PIPELINE_NAME,
         f"test-empty-{empty_dataset}-next-{uuid4()}",
     )
 
     expected_counts = {
-        "rgbi": 0 if empty_dataset == "rgbi" else 1,
-        "keyrate": 0 if empty_dataset == "keyrate" else 1,
+        "rgbi": 0 if empty_dataset in ("rgbi", "both") else 1,
+        "keyrate": 0 if empty_dataset in ("keyrate", "both") else 1,
     }
 
     second_ids = run_inputs(
         second.pipeline_run_id,
         rgbi_rows=(
             []
-            if empty_dataset == "rgbi"
+            if empty_dataset in ("rgbi", "both")
             else [["2026-01-03", 102, "RUB"]]
         ),
         keyrate_rows=(
             [("02.01.2026", "16.50")]
-            if empty_dataset == "keyrate"
+            if empty_dataset in ("keyrate", "both")
             else [("03.01.2026", "17.00")]
         ),
         expected_counts=expected_counts,
