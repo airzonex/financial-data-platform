@@ -1,4 +1,6 @@
 import json
+from datetime import date
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 import pytest
@@ -570,3 +572,54 @@ def test_rgbi_staging_empty_response(
     else:
         with pytest.raises(expected_error):
             loader.read_rows()
+
+
+@pytest.mark.parametrize(
+    ("filename", "requested_start", "expected_dates"),
+    [
+        (
+            "future-start-clamped.html",
+            date(2026, 12, 5),
+            [],
+        ),
+        (
+            "future-start-clamped.html",
+            date(2026, 12, 4),
+            ["04.12.2026"],
+        ),
+        (
+            "keyrate-history.html",
+            date(2026, 12, 3),
+            ["04.12.2026", "03.12.2026"],
+        ),
+    ],
+)
+def test_keyrate_staging_filters_requested_date_range(
+    storage,
+    filename: str,
+    requested_start: date,
+    expected_dates: list[str],
+) -> None:
+    fixture_path = (
+        Path(__file__).resolve().parents[1]
+        / "fixtures"
+        / "cbr"
+        / filename
+    )
+
+    storage.list_objects.return_value = iter(
+        [f"{PREFIX_CBR}/part-0000.html"]
+    )
+    storage.get.return_value = fixture_path.read_bytes()
+
+    loader = KeyrateStagingLoader(
+        run_id=RUN_ID,
+        storage=storage,
+        bucket=BUCKET,
+        prefix=PREFIX_CBR,
+        db_conn_str=DB_CONN_STR,
+    )
+
+    rows = loader.read_rows(requested_start=requested_start)
+
+    assert [row[1] for row in rows] == expected_dates

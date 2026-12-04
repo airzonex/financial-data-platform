@@ -204,7 +204,9 @@ def stage_dataset(
                 prefix=ingestion.objects_prefix,
                 db_conn_str=connection_str,
             )
-            keyrate_rows = keyrate_loader.read_rows()
+            keyrate_rows = keyrate_loader.read_rows(
+                requested_start=dataset_run.requested_start,
+            )
             writer = partial(
                 keyrate_loader.write_rows,
                 rows=keyrate_rows,

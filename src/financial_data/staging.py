@@ -1,5 +1,6 @@
 import json
 from dataclasses import dataclass
+from datetime import date, datetime
 from typing import Any
 
 import psycopg
@@ -100,7 +101,11 @@ class KeyrateStagingLoader:
         )
 
 
-    def read_rows(self) -> list[tuple[int, str, str]]:
+    def read_rows(
+        self,
+        *,
+        requested_start: date | None = None,
+    ) -> list[tuple[int, str, str]]:
         object_name = self._get_single_object_name()
 
         raw_bytes = self.storage.get(
@@ -108,7 +113,24 @@ class KeyrateStagingLoader:
             object_name=object_name
         )
 
-        return self._parse_raw_bytes(raw_bytes)
+        rows = self._parse_raw_bytes(raw_bytes)
+
+        if requested_start is None:
+            return rows
+
+        filtered_rows = []
+
+        for row in rows:
+            # source contains a calendar date, not a timestamp
+            trade_date = datetime.strptime(  # noqa: DTZ007
+                row[1],
+                "%d.%m.%Y",
+            ).date()
+
+            if trade_date >= requested_start:
+                filtered_rows.append(row)
+
+        return filtered_rows
 
 
     def write_rows(
