@@ -3,7 +3,7 @@ import subprocess
 from collections.abc import Iterator
 from datetime import date
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 import psycopg
@@ -18,7 +18,12 @@ from config import (
 
 from financial_data.config import PIPELINE_NAME as APP_PIPELINE_NAME
 from financial_data.ingestion import CbrKeyrateIngestion, MoexRgbiIngestion
-from financial_data.jobs import build_dbt, finalize_pipeline
+from financial_data.jobs import (
+    build_dbt,
+    finalize_pipeline,
+    ingest_dataset,
+    stage_dataset,
+)
 from financial_data.metadata_repo import MetadataRepository
 from financial_data.runtime import RuntimeSettings
 from financial_data.sources import MoexPage
@@ -925,3 +930,246 @@ def test_finalization_allows_next_pipeline_build(
     ) == first_watermarks
 
     assert read_pipeline_state(first.pipeline_run_id) == first_state
+
+
+def test_empty_rgbi_preserves_history_and_watermark(
+    e2e_repository: MetadataRepository,
+    e2e_storage: MinioStorage,
+    dbt_profiles_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = e2e_repository
+
+    monkeypatch.setenv("DBT_PROJECT_DIR", str(DBT_PROJECT_DIR))
+    monkeypatch.setenv("DBT_PROFILES_DIR", str(dbt_profiles_dir))
+
+    # jobs normally use the application's raw bucket
+    # we will route this test through the bucket managed by our test fixtures
+    monkeypatch.setattr(
+        "financial_data.jobs.MINIO_RAW_BUCKET",
+        MINIO_BUCKET,
+    )
+
+    settings = Mock(spec=RuntimeSettings)
+    settings.database_conninfo.return_value = TEST_DB_CONN_STR
+    settings.create_storage.return_value = e2e_storage
+
+    def run_inputs(
+        pipeline_id: int,
+        rgbi_rows: list,
+        keyrate_rows: list[tuple[str, str]],
+    ) -> dict[str, int]:
+        payload = {
+            "history": {
+                "columns": ["TRADEDATE", "CLOSE", "CURRENCYID"],
+                "data": rgbi_rows,
+            },
+            "history.cursor": {
+                "columns": ["INDEX", "TOTAL", "PAGESIZE"],
+                "data": [[0, len(rgbi_rows), 100]],
+            },
+        }
+
+        page = MoexPage(
+            raw=json.dumps(payload).encode("utf-8"),
+            data=payload,
+        )
+
+        html_rows = "".join(
+            f"<tr><td>{trade_date}</td><td>{keyrate}</td></tr>"
+            for trade_date, keyrate in keyrate_rows
+        )
+        html = (
+            "<table>"
+            "<tr><th>Date</th><th>Key Rate</th></tr>"
+            f"{html_rows}"
+            "</table>"
+        ).encode()
+
+        dataset_ids = {}
+
+        with (
+            patch("financial_data.jobs.MoexClient") as moex_client,
+            patch("financial_data.jobs.CbrClient") as cbr_client,
+        ):
+            moex_client.return_value.fetch_rgbi_page.return_value = page
+            cbr_client.return_value.fetch_cbr_page.return_value = html
+
+            for dataset_name, expected_count in (
+                ("rgbi", len(rgbi_rows)),
+                ("keyrate", len(keyrate_rows)),
+            ):
+                dataset = repo.prepare_dataset_run(
+                    pipeline_id,
+                    dataset_name,
+                )
+                dataset_ids[dataset_name] = dataset.run_id
+
+                ingestion = ingest_dataset(dataset.run_id, settings)
+                assert ingestion.objects_saved == 1
+
+                staged = stage_dataset(dataset.run_id, settings)
+                assert staged.records_loaded == expected_count
+
+            moex_client.return_value.fetch_rgbi_page.assert_called_once_with(
+                start=0
+            )
+            cbr_client.return_value.fetch_cbr_page.assert_called_once_with()
+
+        return dataset_ids
+
+    # First run establishes real history for both datasets.
+    first = repo.get_or_create_pipeline_run(
+        APP_PIPELINE_NAME,
+        f"test-empty-rgbi-initial-{uuid4()}",
+    )
+
+    first_ids = run_inputs(
+        first.pipeline_run_id,
+        rgbi_rows=[
+            ["2026-01-01", 100, "RUB"],
+            ["2026-01-02", 101, "RUB"],
+        ],
+        keyrate_rows=[
+            ("01.01.2026", "16.00"),
+            ("02.01.2026", "16.50"),
+        ],
+    )
+
+    build_dbt(first.pipeline_run_id, settings)
+
+    assert finalize_pipeline(first.pipeline_run_id, settings) == {
+        "rgbi": "2026-01-02",
+        "keyrate": "2026-01-02",
+    }
+
+    # Second run has no new RGBI rows, but adds a key-rate row.
+    second = repo.get_or_create_pipeline_run(
+        APP_PIPELINE_NAME,
+        f"test-empty-rgbi-next-{uuid4()}",
+    )
+
+    second_ids = run_inputs(
+        second.pipeline_run_id,
+        rgbi_rows=[],
+        keyrate_rows=[("03.01.2026", "17.00")],
+    )
+
+    build_dbt(second.pipeline_run_id, settings)
+
+    with psycopg.connect(TEST_DB_CONN_STR) as conn:
+        rgbi_history = conn.execute(
+            """
+            SELECT trade_date, rgbi_close, source_run_id
+            FROM int.rgbi_history
+            ORDER BY trade_date
+            """
+        ).fetchall()
+
+        keyrate_range = conn.execute(
+            """
+            SELECT COUNT(*), MIN(trade_date), MAX(trade_date)
+            FROM int.keyrate_history
+            """
+        ).fetchone()
+
+        mart_range = conn.execute(
+            """
+            SELECT COUNT(*), MIN(trade_date), MAX(trade_date)
+            FROM marts.rgbi_keyrate
+            """
+        ).fetchone()
+
+        empty_staging_count = conn.execute(
+            """
+            SELECT COUNT(*)
+            FROM stg.rgbi_history
+            WHERE run_id = %s
+            """,
+            (second_ids["rgbi"],),
+        ).fetchone()
+
+    assert rgbi_history == [
+        (date(2026, 1, 1), 100, first_ids["rgbi"]),
+        (date(2026, 1, 2), 101, first_ids["rgbi"]),
+    ]
+    assert keyrate_range == (
+        3, date(2026, 1, 1), date(2026, 1, 3)
+    )
+    assert mart_range == (
+        2, date(2026, 1, 1), date(2026, 1, 2)
+    )
+    assert empty_staging_count == (0,)
+
+    expected_watermarks = {
+        "rgbi": "2026-01-02",
+        "keyrate": "2026-01-03",
+    }
+
+    assert finalize_pipeline(
+        second.pipeline_run_id,
+        settings,
+    ) == expected_watermarks
+
+    with psycopg.connect(TEST_DB_CONN_STR) as conn:
+        dataset_states = conn.execute(
+            """
+            SELECT dataset, status, records_loaded, actual_max_date
+            FROM metadata.dataset_runs
+            WHERE pipeline_run_id = %s
+            ORDER BY dataset
+            """,
+            (second.pipeline_run_id,),
+        ).fetchall()
+
+        original_state = conn.execute(
+            """
+            SELECT status, finished_at
+            FROM metadata.pipeline_runs
+            WHERE id = %s
+            """,
+            (second.pipeline_run_id,),
+        ).fetchone()
+
+    assert dataset_states == [
+        ("keyrate", "success", 1, date(2026, 1, 3)),
+        ("rgbi", "success", 0, date(2026, 1, 2)),
+    ]
+    assert original_state is not None
+    assert original_state[0] == "success"
+    assert original_state[1] is not None
+
+    assert finalize_pipeline(
+        second.pipeline_run_id,
+        settings,
+    ) == expected_watermarks
+
+    with psycopg.connect(TEST_DB_CONN_STR) as conn:
+        repeated_state = conn.execute(
+            """
+            SELECT status, finished_at
+            FROM metadata.pipeline_runs
+            WHERE id = %s
+            """,
+            (second.pipeline_run_id,),
+        ).fetchone()
+
+    assert repeated_state == original_state
+
+    # Verify the actual preparation path for the next pipeline.
+    third = repo.get_or_create_pipeline_run(
+        APP_PIPELINE_NAME,
+        f"test-empty-rgbi-following-{uuid4()}",
+    )
+
+    next_rgbi = repo.prepare_dataset_run(
+        third.pipeline_run_id,
+        "rgbi",
+    )
+    next_keyrate = repo.prepare_dataset_run(
+        third.pipeline_run_id,
+        "keyrate",
+    )
+
+    assert next_rgbi.requested_start == date(2026, 1, 3)
+    assert next_keyrate.requested_start == date(2026, 1, 4)
