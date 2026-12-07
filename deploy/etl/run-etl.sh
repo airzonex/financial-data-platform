@@ -10,7 +10,7 @@ image_tag="$1"
 shift
 
 # accept Docker tag characters, with a maximum length of 128
-if [[ ! "$image_tag" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_,-]{0,127}$ ]]; then
+if [[ ! "$image_tag" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]]; then
     echo "Invalid image tag: $image_tag" >&2
     exit 2
 fi

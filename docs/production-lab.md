@@ -1,0 +1,263 @@
+# Production lab
+
+This guide describes the existing three-VM deployment and its operating procedures. It is not yet a complete clean-machine provisioning guide.
+
+## Topology
+
+| VM | Lab address | Responsibilities |
+|---|---|---|
+| `fdp-airflow` | `192.168.122.7` | Airflow API, scheduler, DAG processor, and Airflow metadata PostgreSQL |
+| `fdp-etl` | `192.168.122.241` | Versioned ETL containers executing Python jobs and dbt |
+| `fdp-storage` | `192.168.122.214` | Application PostgreSQL database and MinIO |
+
+These addresses belong to the local libvirt network. Adapt them when deploying elsewhere.
+
+All three VMs run on one physical laptop. The lab demonstrates service separation and operational workflows, but does not provide high availability.
+
+## Execution model
+
+The `financial_data_ssh` DAG connects to the ETL VM through the `fdp_etl_ssh` Airflow connection.
+
+Each SSH task invokes:
+
+```text
+/home/airat/fdp/bin/run-etl.sh IMAGE_TAG CLI_COMMAND [ARGUMENTS...]
+```
+
+The runner starts `financial-etl:IMAGE_TAG` with:
+
+- Runtime configuration from `/home/airat/fdp/config/etl.env`.
+- A read-only CA bundle mounted at `/app/certs/ca-bundle.pem`.
+- `SSL_CERT_FILE` pointing to that bundle.
+- `--pull=never`, requiring the image to exist on the ETL VM.
+- `--rm`, removing the container after execution.
+
+The ETL image runs as UID/GID `10001`. Application credentials are supplied at runtime rather than baked into it.
+
+Airflow uses LocalExecutor. Its scheduler executes the SSH operators; the ETL workloads themselves run on `fdp-etl`.
+
+The runner requires noninteractive sudo access to Docker. Docker access is privileged host access; this lab does not implement a narrowly restricted remote execution service.
+
+## Configuration and persistent data
+
+| Component | Configuration or storage |
+|---|---|
+| Application PostgreSQL | Database `financial`, application role `fdp_app` |
+| PostgreSQL data | Docker volume `fdp-storage-postgres-data` |
+| MinIO data | Host directory `/srv/fdp/minio` |
+| Storage Compose settings | `~/fdp/deploy/storage/.env` |
+| Airflow Compose settings | `~/fdp/deploy/airflow/.env` |
+| Airflow database | Separate PostgreSQL service; Compose volume key `airflow-postgres` |
+| Airflow DAGs | `~/fdp/deploy/airflow/dags/` |
+| Airflow logs | `~/fdp/deploy/airflow/logs/` |
+| Airflow SSH material | `/home/airat/fdp/config/ssh/` |
+| ETL runtime settings | `/home/airat/fdp/config/etl.env` |
+
+The Airflow metadata database is separate from application pipeline metadata stored in the `metadata` schema of the `financial` database.
+
+The storage PostgreSQL service mounts the repository's `postgres/init` directory through a relative path. Preserve the repository directory layout when copying deployment files.
+
+Database initialization scripts apply when initializing an empty database volume. Updating those files does not migrate an existing database.
+
+MinIO runs as UID/GID `65532`. Its host data directory must exist and be writable by that identity.
+
+Do not commit real environment files, private SSH keys, or passwords. Persist Airflow's Fernet key and other configured secrets across restarts.
+
+## Environment files and credential mapping
+
+Repository examples contain placeholders, not deployment credentials.
+
+| Repository example | Deployment destination |
+|---|---|
+| `deploy/storage/.env.example` | `fdp-storage:~/fdp/deploy/storage/.env` |
+| `deploy/etl/.env.example` | `fdp-etl:/home/airat/fdp/config/etl.env` |
+| `deploy/airflow/.env.example` | `fdp-airflow:~/fdp/deploy/airflow/.env` |
+
+Restrict the deployed files to their owner:
+
+```bash
+chmod 600 .env
+```
+
+For the ETL configuration:
+
+```bash
+chmod 600 /home/airat/fdp/config/etl.env
+```
+
+### Storage and ETL credentials
+
+ETL settings must match the application credentials initialized on storage:
+
+| ETL setting | Storage value |
+|---|---|
+| `DBT_HOST` | `STORAGE_BIND_IP` |
+| `DBT_PORT` | Published PostgreSQL port, currently `5432` |
+| `DBT_DBNAME` | `financial` |
+| `DBT_USER` | `fdp_app` |
+| `DBT_PASSWORD` | `FDP_APP_PASSWORD` |
+| `MINIO_ENDPOINT` | `STORAGE_BIND_IP:9000` |
+| `MINIO_ACCESS_KEY` | `MINIO_APP_USER` |
+| `MINIO_SECRET_KEY` | `MINIO_APP_PASSWORD` |
+| `MINIO_SECURE` | `false` for the current private-network HTTP endpoint |
+
+Do not generate separate passwords for the ETL side. PostgreSQL and MinIO administrator credentials are not used by ETL jobs.
+
+The `DBT_*` variables configure database access for the ETL application and dbt. `DBT_PROJECT_DIR` and `DBT_PROFILES_DIR` are supplied by the ETL image.
+
+The HTTPS CA bundle used for external sources is independent of `MINIO_SECURE`. The current MinIO connection uses HTTP on the lab network.
+
+### Airflow secrets
+
+Airflow uses its own database credentials, separate from `fdp_app`.
+
+For initial setup only, generate three independent values by running this command once for each of `AIRFLOW_DB_PASSWORD`, `AIRFLOW_API_SECRET_KEY`, and `AIRFLOW_JWT_SECRET`:
+
+```bash
+openssl rand -hex 32
+```
+
+Generate the Fernet key using the installed Airflow image on `fdp-airflow`:
+
+```bash
+sudo -n docker run --rm \
+  --entrypoint python \
+  financial-airflow:3.3.1-ssh.1 \
+  -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'
+```
+
+Save each value in the corresponding `.env` field. Do not include generated secrets in Git, screenshots, or shared command output.
+
+Set `AIRFLOW_UID` to the deployment user's UID:
+
+```bash
+id -u
+```
+
+Keep existing secrets when updating an established deployment. Changing `.env` does not automatically rotate an existing PostgreSQL role password. Replacing the Fernet key without a rotation procedure can make stored Airflow connection secrets unreadable.
+
+### Image references
+
+Storage image tags in `.env.example` are candidates for initial setup. Resolve and record tested image digests in the deployed storage `.env`.
+
+The example files alone do not reproduce the exact images used by an existing lab. Airflow and ETL image builds also depend on their base images and installed Python dependencies.
+
+## SSH and TLS
+
+Airflow uses a dedicated SSH key for the ETL connection. Only the scheduler service mounts the SSH directory.
+
+Host-key verification is enabled. Verify the ETL server's host key through a trusted channel before configuring the connection.
+
+The ETL CA bundle combines the image's public CA certificates with the additional trusted CA needed for the observed MOEX certificate chain. Obtain and verify additional CA certificates through a trusted channel. TLS verification remains enabled.
+
+Changing the image does not automatically regenerate the externally mounted CA bundle.
+
+## Schedule and incremental loading
+
+The DAG runs daily at 10:00 in `Europe/Samara`:
+
+```python
+schedule="0 10 * * *"
+catchup=False
+max_active_runs=1
+```
+
+The default ETL image tag is pinned in the DAG's `etl_image_tag` parameter. Manual runs may override it with another image already installed on the ETL server.
+
+Source request dates come from application watermarks, not Airflow data interval boundaries. A later successful run can retrieve data accumulated during downtime, subject to source availability.
+
+Valid no-new-data runs preserve previous watermarks. An initial empty run retains null watermarks and the initial requested start date.
+
+The laptop and VMs must be running for execution. The browser SSH tunnel is not required for scheduling.
+
+## Deploy an ETL image
+
+Run on the development machine from a clean, committed revision:
+
+```bash
+git status --short
+ETL_TAG=$(git rev-parse --short=12 HEAD)
+```
+
+```bash
+docker build -f Dockerfile.etl -t "financial-etl:$ETL_TAG" .
+```
+
+```bash
+(
+  set -o pipefail
+  docker image save "financial-etl:${ETL_TAG:?Set ETL_TAG first}" |
+    ssh fdp-etl 'sudo -n docker image load'
+)
+```
+
+Verify connectivity:
+
+```bash
+ssh fdp-etl \
+  "/home/airat/fdp/bin/run-etl.sh \
+  ${ETL_TAG:?Set ETL_TAG first} check-connections"
+```
+
+This checks PostgreSQL and MinIO connectivity. A complete pipeline run also verifies external-source access and transformations.
+
+Loading an image does not change which version Airflow uses. For a release, update the SSH DAG's default `etl_image_tag` to the verified tag, test and commit that DAG change, then deploy the DAG. Alternatively, supply the tag explicitly for a manual verification run.
+
+Keep previous images available for rollback and existing runs. Do not overwrite a released image tag with different image contents.
+
+## Deploy the SSH DAG
+
+Let active DAG runs finish, then pause the DAG and confirm that no runs remain active before replacing its deployed definition. Pausing is not a mechanism for gracefully draining an active run.
+
+From the development machine:
+
+```bash
+scp airflow/dags/financial_data_ssh_dag.py \
+  fdp-airflow:/home/airat/fdp/deploy/airflow/dags/financial_data_ssh_dag.py
+```
+
+Check for import errors, verify the default image tag, and unpause the DAG. Inspect the next scheduled run in the UI.
+
+Schedule-only changes do not require rebuilding the ETL image.
+
+## Access the Airflow UI
+
+From the development machine:
+
+```bash
+ssh -N -o ExitOnForwardFailure=yes \
+  -L 18081:127.0.0.1:8080 fdp-airflow
+```
+
+Open http://localhost:18081 and log in using the configured FAB account.
+
+The production lab uses FAB authentication. The local Compose deployment has separate authentication instructions.
+
+## Inspect services
+
+On `fdp-airflow`:
+
+```bash
+cd ~/fdp/deploy/airflow
+sudo docker compose ps
+sudo docker compose logs --tail=100 airflow-scheduler airflow-dag-processor
+```
+
+On `fdp-storage`:
+
+```bash
+cd ~/fdp/deploy/storage
+sudo docker compose ps
+sudo docker compose logs --tail=100 postgres minio
+```
+
+Application log messages written to stderr can appear as WARNING entries in Airflow's SSH logs even when their original severity is INFO. Check the task outcome and actual message before interpreting them as failures.
+
+## Operational limitations
+
+- Deployment currently uses manual image transfer and DAG copying.
+- A killed process may leave a step marked `running`; safe operator recovery is follow-up work.
+- Failure notifications and tested backup/restore procedures are not implemented yet.
+- Ordinary incremental loading does not automatically retrieve corrections to dates before the watermark.
+- Reverting an image or DAG does not undo database migrations or data changes.
+- Avoid `docker compose down -v` on the lab: it removes Compose-managed volumes, including PostgreSQL data.

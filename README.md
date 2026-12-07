@@ -4,25 +4,53 @@ End-to-end Data Engineering pet project for collecting, storing, transforming an
 
 The project demonstrates a production-oriented batch data pipeline with incremental ingestion, raw data preservation, metadata-driven processing, data lineage, dbt transformations, orchestration with Airflow, automated testing and Docker-based infrastructure.
 
+## Deployment modes
+
+The project supports two deployment modes:
+
+| Mode | Orchestration | Execution | Storage |
+|---|---|---|---|
+| Local Docker Compose | `financial_data` DAG | Application code runs in the Airflow environment | PostgreSQL and MinIO in the local Compose stack |
+| Production lab | `financial_data_ssh` DAG | Airflow launches versioned ETL containers on a separate server over SSH | PostgreSQL and MinIO on a dedicated storage VM |
+
+See [Production lab](docs/production-lab.md) for topology, deployment procedures, scheduling, and operational limitations.
+
+The production lab uses three local virtual machines:
+
+- `fdp-airflow`: Airflow orchestration and its own metadata database.
+- `fdp-etl`: Docker-based Python and dbt job execution.
+- `fdp-storage`: application PostgreSQL database and MinIO raw storage.
+
+The lab demonstrates separation of services, deployment versions, runtime credentials, and failure handling. All three VMs share one physical host; this is not a highly available deployment.
+
 ## Architecture
 
 ```mermaid
-flowchart LR
-    MOEX[MOEX API] --> INGEST[Python Ingestion]
-    CBR[CBR API] --> INGEST
+flowchart TB
+    SOURCES["MOEX and CBR"]
 
-    INGEST --> RAW[MinIO Raw]
-    RAW --> STG[PostgreSQL Staging]
-    STG --> DBT[dbt]
+    subgraph ORCH["fdp-airflow"]
+        AF["Airflow"]
+        ADB[("Airflow metadata PostgreSQL")]
+        AF --> ADB
+    end
 
-    DBT --> INT[Intermediate Models]
-    INT --> MARTS[Data Marts]
+    subgraph EXEC["fdp-etl"]
+        RUNNER["SSH runner"]
+        ETL["Versioned Python and dbt container"]
+        RUNNER --> ETL
+    end
 
-    AF[Apache Airflow] -. orchestrates .-> INGEST
-    AF -. orchestrates .-> STG
-    AF -. orchestrates .-> DBT
+    subgraph STORAGE["fdp-storage"]
+        RAW[("MinIO raw responses")]
+        DB[("PostgreSQL: metadata, stg, int, marts")]
+    end
 
-    AF -. execution state .-> META[(Metadata)]
+    AF -->|"SSH commands"| RUNNER
+    SOURCES -->|"HTTPS responses"| ETL
+    ETL -->|"Save raw responses"| RAW
+    RAW -->|"Read for staging"| ETL
+    ETL -->|"Load, transform, track state"| DB
 ```
 
 ## Stack
@@ -46,7 +74,7 @@ flowchart LR
 * Metadata-driven watermarks
 * Idempotent staging
 * Separation of pipeline and dataset state
-* End-to-end data lineage
+* Dataset lineage from raw objects through intermediate models
 * dbt-based transformations
 * Airflow orchestration
 * Unit, integration and end-to-end testing
@@ -55,7 +83,7 @@ flowchart LR
 
 ## Data flow
 
-1. Airflow creates a pipeline run and dataset runs for the required datasets
+1. Airflow orchestrates pipeline and dataset creation; in the SSH deployment, these operations execute through the ETL CLI on `fdp-etl`
 2. Metadata determines the requested source start date using the last successfully processed watermark
 3. Python ingestion retrieves data from the MOEX and CBR APIs
 4. Raw HTTP responses are stored unchanged in MinIO
@@ -114,26 +142,44 @@ The watermark is based on the maximum date successfully processed by the transfo
 
 This ensures that the next incremental load starts from data that was actually processed successfully.
 
-## Idempotency
+## No-new-data handling
 
-Each dataset load has unique `dataset_run_id`.
+A successful run does not necessarily advance a dataset watermark.
 
-Raw objects and staging records are associated with this identifier. A retry therefore uses a separate dataset run and does not overwrite data belonging to previous successful runs.
+- A valid empty MOEX response is preserved as a raw object and stages zero rows.
+- CBR can return rows older than the requested start date. The staging job filters those rows out.
+- Missing or malformed source data is not automatically treated as a valid empty response.
+- A dataset with zero eligible rows preserves its previous successful watermark.
+- If no previous watermark exists, it remains null and the next request retains the initial start date of `2014-01-01`.
+- dbt retains eligible historical data when the current dataset run is empty.
 
-Staging loaders also remove records belonging to the current run before inserting them, making repeated execution of the same staging step idempotent.
+Incremental requests begin after the last successful watermark. Corrections to older source dates therefore require an explicit reprocessing strategy; ordinary incremental runs do not automatically retrieve them.
 
-## Metadata and pipeline step
+## Retries and idempotency
 
-Pipeline execution state and dataset load state are stored separately.
+The SSH pipeline uses a request key derived from the Airflow DAG ID and run ID. Repeating `start-run` with the same request key returns the existing pipeline run.
 
-```mermaid
-flowchart TB
-    AF[Apache Airflow] --> META[(Metadata PostgreSQL)]
+Dataset preparation reuses the dataset run already associated with that pipeline and dataset.
 
-    META --- PR[pipeline_runs]
-    META --- PS[pipeline_steps]
-    META --- DR[dataset_runs]
-```
+Processing steps use attempt identifiers:
+
+- A completed step returns its stored result without repeating work.
+- A failed step can be claimed again with a new attempt identifier.
+- A step already marked `running` rejects another claim.
+- Ingestion writes raw objects under an attempt-specific prefix.
+- Staging row changes, recorded counts, and successful step completion are committed in one database transaction.
+
+A PostgreSQL advisory lock serializes cooperating dbt builds and finalization operations. An unfinished dbt build belonging to another pipeline also blocks a new build until the original pipeline is resolved.
+
+These guarantees apply to the CLI jobs used by the SSH DAG. They do not imply that clearing every task in a completed DAG run is supported.
+
+A process killed before recording its result may leave a step marked `running`. An operator recovery procedure for interrupted attempts is planned.
+
+## Application pipeline metadata
+
+The ETL jobs record application execution state in three PostgreSQL tables: `metadata.pipeline_runs`, `metadata.pipeline_steps`, and `metadata.dataset_runs`.
+
+These tables are separate from Airflow's own metadata database.
 
 ### `metadata.pipeline_runs`
 
@@ -147,6 +193,7 @@ Tracks the lifecycle of a complete pipeline execution.
 | `finished_at` | Completion timestamp |
 | `status` | `running`, `success`, `error` |
 | `error` | Error message, if any |
+| `request_key` | Request identifier, unique within a pipeline name, used to reuse a pipeline run |
 
 ### `metadata.pipeline_steps`
 
@@ -164,6 +211,8 @@ Tracks execution status and metrics of individual pipeline steps.
 | `records_in` | Records in, if any |
 | `records_out` | Records out, if any |
 | `error` | Error message, if any |
+| `attempt_id` | Identifier of the current or most recent claimed attempt |
+| `attempt_count` | Number of claimed attempts |
 
 ### `metadata.dataset_runs`
 
@@ -175,7 +224,7 @@ Tracks the state of a specific dataset load and its incremental watermark.
 | `pipeline_run_id` | Pipeline run identifier |
 | `dataset` | Dataset name |
 | `requested_start` | Requested start of source data |
-| `actual_max_date` | Maximum date successfully processed by the transformation layer |
+| `actual_max_date` | Successful watermark; preserved for an empty run, or null if no history exists |
 | `records_loaded` | Records loaded count |
 | `status` | `running`, `success`, `error` |
 | `minio_bucket` | MinIO bucket with raw responses |
@@ -184,114 +233,83 @@ Tracks the state of a specific dataset load and its incremental watermark.
 
 ## Data lineage
 
-Each dataset load is identified by a unique `dataset_run_id`, which is propagated through the pipeline:
+`metadata.dataset_runs.id` identifies each dataset load. Raw object locations are recorded in metadata, staging rows carry that identifier as `run_id`, and intermediate models expose it as `source_run_id`.
 
-```text
-metadata.dataset_runs.id
-        ↓
-MinIO raw objects
-        ↓
-staging.run_id
-        ↓
-int.source_run_id
-        ↓
-data marts
-```
-
-This provides a traceable relationship between a transformed dataset and the raw ingestion that produced it.
+The current mart does not expose source run identifiers directly. Its values can be traced through the intermediate models and dataset metadata.
 
 ## Project structure
 
-```text
-.
-├── airflow
-│   ├── config
-│   └── dags
-│       └── financial_data_dag.py
-├── dbt
-│   └── financial_data
-│       ├── dbt_project.yml
-│       ├── macros
-│       │   └── generate_schema_name.sql
-│       ├── models
-│       │   ├── intermediate
-│       │   │   ├── keyrate_history.sql
-│       │   │   ├── _models.yml
-│       │   │   ├── rgbi_history.sql
-│       │   │   └── _sources.yml
-│       │   └── marts
-│       │       ├── _models.yml
-│       │       └── rgbi_keyrate.sql
-│       └── profiles.yml
-├── docker-compose.yml
-├── Dockerfile
-├── minio
-│   └── init
-│       └── create-buckets.sh
-├── postgres
-│   └── init
-│       ├── 01-init.sql
-│       ├── 02-metadata.sql
-│       └── 03-stg.sql
-├── pyproject.toml
-├── README.md
-├── src
-│   └── financial_data
-│       ├── config.py
-│       ├── ingestion.py
-│       ├── __init__.py
-│       ├── metadata_repo.py
-│       ├── py.typed
-│       ├── sources.py
-│       ├── staging.py
-│       ├── storage.py
-│       └── transformation.py
-└── tests
-    ├── config.py
-    ├── conftest.py
-    ├── e2e
-    │   └── test_end_to_end.py
-    ├── integration
-    │   ├── conftest.py
-    │   ├── test_metadata_repo.py
-    │   ├── test_staging_postgres.py
-    │   └── test_storage.py
-    └── unit
-        ├── test_dag_structure.py
-        ├── test_ingestion.py
-        ├── test_sources.py
-        ├── test_staging.py
-        ├── test_transformation.py
-        └── test_utils.py
-```
+| Path | Purpose |
+|---|---|
+| `src/financial_data/` | ETL CLI, jobs, clients, loaders, metadata operations, and locking |
+| `airflow/dags/financial_data_dag.py` | Original local Compose DAG |
+| `airflow/dags/financial_data_ssh_dag.py` | Production-lab SSH DAG |
+| `dbt/financial_data/` | dbt models, source definitions, macros, and profiles |
+| `postgres/init/` | Application schema initialization |
+| `minio/init/` | Original local Compose bucket initialization |
+| `deploy/storage/` | Lab storage Compose configuration and bootstrap scripts |
+| `deploy/etl/` | ETL runner and example runtime configuration |
+| `deploy/airflow/` | Lab Airflow image, Compose configuration, and environment example |
+| `docs/production-lab.md` | Lab architecture and operating procedures |
+| `requirements/airflow-dev.txt` | Separate Airflow development dependencies |
+| `tests/unit/` | ETL unit tests |
+| `tests/integration/` | Database and object-storage integration tests |
+| `tests/e2e/` | Pipeline tests using real storage and dbt |
+| `tests/airflow/` | SSH DAG structure and configuration tests |
+| `tests/etl_fixtures.py` | Shared ETL test fixtures |
+| `tests/config.py` | Test infrastructure configuration |
+| `Dockerfile.etl` | Standalone ETL image |
+| `Dockerfile` | Original local deployment image |
+| `docker-compose.yml` | Original single-machine deployment |
+| `.github/workflows/ci.yml` | ETL, Airflow, and Compose validation jobs |
 
 ## Tests
 
 The project includes unit, integration, and end-to-end tests.
 
-### Run tests locally
-
-Install development dependencies:
-
-```bash
-pip install -e ".[dev]"
-```
-
-Run all tests:
-
-```bash
-pytest
-```
-
 ### Test levels
 
-* **Unit tests** — test individual components in isolation using mocks.
-* **Integration tests** — test staging loaders, metadata repository and storage against real PostgreSQL and MinIO where applicable.
-* **End-to-end tests** — test the complete ingestion → staging → dbt transformation flow using real PostgreSQL and MinIO, while external MOEX/CBR APIs are mocked.
+* **Unit tests** — test individual components in isolation, using mocks where needed.
+* **Integration tests** — test metadata operations, staging, and storage against real PostgreSQL and MinIO where applicable.
+* **End-to-end tests** — exercise ingestion, staging, dbt transformations, and finalization using real PostgreSQL and MinIO, while external MOEX/CBR responses are mocked.
+* **Airflow DAG tests** — validate the SSH DAG's tasks, dependencies, and configuration without executing remote jobs.
 
-Integration and end-to-end tests require the project's PostgreSQL and MinIO services to be running.
+Integration and end-to-end tests require PostgreSQL and MinIO test services configured through `tests/config.py`. Their fixtures clear test data, so they must not use the production-lab database or bucket.
 
-## CI/CD
+### ETL tests
+
+In the ETL development environment:
+
+```bash
+python -m pip install -e ".[dev]"
+python -m pytest -q tests/unit/
+python -m pytest -q tests/integration/
+python -m pytest -q tests/e2e/
+```
+
+### Airflow tests
+
+Use a separate Python 3.12 environment:
+
+```bash
+python3.12 -m venv .venv-airflow
+```
+
+```bash
+.venv-airflow/bin/python -m pip install \
+  -r requirements/airflow-dev.txt \
+  pytest \
+  --constraint \
+  "https://raw.githubusercontent.com/apache/airflow/constraints-3.3.1/constraints-3.12.txt"
+```
+
+```bash
+.venv-airflow/bin/python -m pytest -q tests/airflow/
+```
+
+These tests inspect the SSH DAG without executing remote ETL jobs.
+
+## Continuous integration
 
 GitHub Actions validates both the application code and the Docker-based runtime environment.
 
@@ -308,12 +326,13 @@ The CI pipeline runs:
 * PostgreSQL readiness checks
 * MinIO readiness checks
 * Airflow API and service checks
+* Airflow DAG tests in a separate dependency environment
 
 The Docker Compose smoke test verifies that the complete local infrastructure can be built, initialized and started successfully.
 
-## Airflow Connections
+## Local Compose Airflow connections
 
-The DAG uses the following Airflow Connections:
+The local `financial_data` DAG uses the following Airflow Connections:
 
 | Connection ID | Type | Purpose |
 |---|---|---|
@@ -322,13 +341,21 @@ The DAG uses the following Airflow Connections:
 
 Credentials are intentionally not stored in the repository.
 
-## How to run
+## Run the local Compose deployment
+
+This deployment runs the original `financial_data` DAG.
+
+The shared DAG directory also contains `financial_data_ssh`, which requires the separate production-lab SSH connection and ETL server. Do not enable it in the local deployment unless those dependencies have been configured.
+
+CI verifies local service startup. The production-lab SSH pipeline has additionally been verified through complete manual and scheduled runs against the external sources.
+
+The local deployment does not currently include the additional MOEX CA-bundle configuration used by the production lab. Depending on the certificate chain presented by MOEX, local ingestion may fail TLS verification. Do not disable certificate verification to bypass this.
 
 Clone the repository:
 
 ```bash
-git clone <repository-url>
-cd financial-data-platform
+git clone <repository-url> fin_market_data_platform
+cd fin_market_data_platform
 ```
 
 Create host directories for Airflow volumes, so they are owned by your user rather than root:
@@ -349,7 +376,7 @@ The values provided in `.env.example` are intended for local development only an
 Start the infrastructure:
 
 ```bash
-docker compose up -d
+docker compose up -d --build
 ```
 
 After the services have started, retrieve the generated Airflow password:
@@ -362,13 +389,15 @@ docker compose exec airflow-api-server \
 Open the Airflow UI at:
 
 ```text
-http://localhost:8080
+http://localhost:<AIRFLOW_PORT>
 ```
 
 Log in using:
 
-* Username: admin
-* Password: the generated password from `simple_auth_manager_passwords.json.generated`
+- Username: the value of `AIRFLOW_ADMIN_USERNAME` in `.env`.
+- Password: the generated value for that user in `/opt/airflow/simple_auth_manager_passwords.json.generated`.
+
+The `admin` value in the Simple Auth Manager configuration is a role, not a password.
 
 Before triggering the `financial_data` DAG, create Airflow Connections described above.
 
@@ -378,15 +407,15 @@ Open:
 
 ### `financial_postgres`
 
-| Field           | Value                |
-| --------------- | -------------------- |
-| Connection Id   | `financial_postgres` |
-| Connection Type | `PostgreSQL`         |
-| Host            | `postgres`           |
-| Database        | `financial`          |
-| Login           | `airflow`            |
-| Password        | `airflow`            |
-| Port            | `5432`               |
+| Field | Value |
+|---|---|
+| Connection Id | `financial_postgres` |
+| Connection Type | `PostgreSQL` |
+| Host | `postgres` |
+| Database | Value of `POSTGRES_DB` in `.env` |
+| Login | Value of `POSTGRES_USER` in `.env` |
+| Password | Value of `POSTGRES_PASSWORD` in `.env` |
+| Port | `5432` |
 
 The connection uses the Docker Compose service name `postgres` as the host because Airflow runs inside the Docker Compose network.
 
@@ -398,8 +427,8 @@ The connection uses the Docker Compose service name `postgres` as the host becau
 | Connection Type       | `Generic`                               |
 | Host                  | `minio`                                 |
 | Port                  | `9000`                                  |
-| Login                 | `minioadmin`                            |
-| Password              | `minioadmin`                            |
+| Login                 | Value of `MINIO_ROOT_USER` in `.env` |
+| Password              | Value of `MINIO_ROOT_PASSWORD` in `.env` |
 
 The connection uses the Docker Compose service name `minio` as the host because Airflow runs inside the same Docker Compose network.
 
@@ -411,4 +440,4 @@ Once the connections are created:
 2. Monitor pipeline execution in Airflow
 3. Inspect raw data in MinIO and transformed data in PostgreSQL
 
-The project is designed to run locally using Docker Compose.
+For the separate three-VM deployment, see [Production lab](docs/production-lab.md).
