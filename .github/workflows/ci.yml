@@ -74,7 +74,9 @@ jobs:
           done
 
       - name: Lint
-        run: ruff check src/ tests/ airflow/
+        run:  |
+          ruff --version
+          ruff check src/ tests/ airflow/
 
       - name: Type check
         run: mypy
