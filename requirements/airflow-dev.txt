@@ -1,0 +1,5 @@
+apache-airflow==3.3.1
+apache-airflow-providers-ssh
+apache-airflow-providers-postgres
+apache-airflow-providers-fab
+pytest

@@ -1,3 +1,4 @@
+import json
 import subprocess
 from datetime import UTC, datetime
 
@@ -300,7 +301,11 @@ def financial_data_dag():
                     'dbt',
                     'build',
                     '--project-dir',
-                    '/opt/airflow/dbt/financial_data'
+                    '/opt/airflow/dbt/financial_data',
+                    '--vars',
+                    json.dumps({
+                        'pipeline_run_id': pipeline_info.pipeline_run_id,
+                    }),
                 ],
                 check=True
             )

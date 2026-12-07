@@ -57,3 +57,13 @@ create table if not exists metadata.dataset_runs(
     minio_prefix    text,
     objects_saved   bigint
 );
+
+ALTER TABLE metadata.pipeline_runs
+    ADD COLUMN IF NOT EXISTS request_key text;
+
+CREATE UNIQUE INDEX IF NOT EXISTS pipeline_runs_request_key_uq
+    ON metadata.pipeline_runs (pipeline_name, request_key);
+
+ALTER TABLE metadata.pipeline_steps
+    ADD COLUMN IF NOT EXISTS attempt_id uuid,
+    ADD COLUMN IF NOT EXISTS attempt_count integer NOT NULL DEFAULT 0;
