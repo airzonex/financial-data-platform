@@ -1232,3 +1232,172 @@ def test_empty_dataset_preserves_history_and_watermark(
     assert next_keyrate.requested_start == (
         expected_dates["keyrate"] + timedelta(days=1)
     )
+
+
+def test_initial_empty_pipeline_preserves_initial_start(
+    e2e_repository: MetadataRepository,
+    e2e_storage: MinioStorage,
+    dbt_profiles_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = e2e_repository
+
+    monkeypatch.setenv("DBT_PROJECT_DIR", str(DBT_PROJECT_DIR))
+    monkeypatch.setenv("DBT_PROFILES_DIR", str(dbt_profiles_dir))
+    monkeypatch.setattr(
+        "financial_data.jobs.MINIO_RAW_BUCKET",
+        MINIO_BUCKET,
+    )
+
+    settings = Mock(spec=RuntimeSettings)
+    settings.database_conninfo.return_value = TEST_DB_CONN_STR
+    settings.create_storage.return_value = e2e_storage
+
+    pipeline = repo.get_or_create_pipeline_run(
+        APP_PIPELINE_NAME,
+        f"test-initial-empty-{uuid4()}",
+    )
+
+    payload = {
+        "history": {
+            "columns": ["TRADEDATE", "CLOSE", "CURRENCYID"],
+            "data": [],
+        },
+        "history.cursor": {
+            "columns": ["INDEX", "TOTAL", "PAGESIZE"],
+            "data": [[0, 0, 100]],
+        },
+    }
+    page = MoexPage(
+        raw=json.dumps(payload).encode("utf-8"),
+        data=payload,
+    )
+
+    # synthetic response: valid data older than the initial start
+    html = b"""
+    <table>
+        <tr><th>Date</th><th>Key Rate</th></tr>
+        <tr><td>31.12.2013</td><td>5.50</td></tr>
+    </table>
+    """
+
+    with(
+        patch("financial_data.jobs.MoexClient") as moex_client,
+        patch("financial_data.jobs.CbrClient") as cbr_client,
+    ):
+        moex_client.return_value.fetch_rgbi_page.return_value = page
+        cbr_client.return_value.fetch_cbr_page.return_value = html
+
+        for dataset_name in ("rgbi", "keyrate"):
+            dataset = repo.prepare_dataset_run(
+                pipeline.pipeline_run_id,
+                dataset_name,
+            )
+            assert dataset.requested_start == date(2014, 1, 1)
+
+            ingestion = ingest_dataset(dataset.run_id, settings)
+            assert ingestion.objects_saved == 1
+
+            staged = stage_dataset(dataset.run_id, settings)
+            assert staged.records_loaded == 0
+
+        moex_client.return_value.fetch_rgbi_page.assert_called_once_with(
+            start=0,
+        )
+        cbr_client.return_value.fetch_cbr_page.assert_called_once_with()
+
+    # real dbt execution must also work without historical rows
+    build_dbt(pipeline.pipeline_run_id, settings)
+
+    with psycopg.connect(TEST_DB_CONN_STR) as conn:
+        table_counts = conn.execute(
+            """
+            SELECT 'stg.rgbi_history', COUNT(*)
+            FROM stg.rgbi_history
+            UNION ALL
+            SELECT 'stg.keyrate_history', COUNT(*)
+            FROM stg.keyrate_history
+            UNION ALL
+            SELECT 'int.rgbi_history', COUNT(*)
+            FROM int.rgbi_history
+            UNION ALL
+            SELECT 'int.keyrate_history', COUNT(*)
+            FROM int.keyrate_history
+            UNION ALL
+            SELECT 'marts.rgbi_keyrate', COUNT(*)
+            FROM marts.rgbi_keyrate
+            """
+        ).fetchall()
+
+    assert dict(table_counts) == {
+        "stg.rgbi_history": 0,
+        "stg.keyrate_history": 0,
+        "int.rgbi_history": 0,
+        "int.keyrate_history": 0,
+        "marts.rgbi_keyrate": 0,
+    }
+
+    expected_watermarks = {"rgbi": None, "keyrate": None}
+
+    assert finalize_pipeline(
+        pipeline.pipeline_run_id,
+        settings,
+    ) == expected_watermarks
+
+    with psycopg.connect(TEST_DB_CONN_STR) as conn:
+        dataset_states = conn.execute(
+            """
+            SELECT dataset, status, records_loaded, actual_max_date
+            FROM metadata.dataset_runs
+            WHERE pipeline_run_id = %s
+            ORDER BY dataset
+            """,
+            (pipeline.pipeline_run_id,),
+        ).fetchall()
+
+        original_state = conn.execute(
+            """
+            SELECT status, finished_at
+            FROM metadata.pipeline_runs
+            WHERE id = %s
+            """,
+            (pipeline.pipeline_run_id,),
+        ).fetchone()
+
+    assert dataset_states == [
+        ("keyrate", "success", 0, None),
+        ("rgbi", "success", 0, None)
+    ]
+    assert original_state is not None
+    assert original_state[0] == "success"
+    assert original_state[1] is not None
+
+    # finalization must remain repeatable with null watermarks
+    assert finalize_pipeline(
+        pipeline.pipeline_run_id,
+        settings,
+    ) == expected_watermarks
+
+    with psycopg.connect(TEST_DB_CONN_STR) as conn:
+        repeated_state = conn.execute(
+            """
+            SELECT status, finished_at
+            FROM metadata.pipeline_runs
+            WHERE id = %s
+            """,
+            (pipeline.pipeline_run_id,),
+        ).fetchone()
+
+    assert repeated_state == original_state
+
+    following = repo.get_or_create_pipeline_run(
+        APP_PIPELINE_NAME,
+        f"test-after-initial-empty-{uuid4()}",
+    )
+
+    for dataset_name in ("rgbi", "keyrate"):
+        dataset = repo.prepare_dataset_run(
+            following.pipeline_run_id,
+            dataset_name,
+        )
+        assert dataset.requested_start == date(2014, 1, 1)
