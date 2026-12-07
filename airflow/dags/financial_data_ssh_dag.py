@@ -90,8 +90,8 @@ def parse_dataset_info(
 with DAG(
     dag_id="financial_data_ssh",
     description="Run the financial pipeline on the ETL server via SSH",
-    start_date=pendulum.datetime(2026, 1, 1, tz="UTC"),
-    schedule=None,
+    start_date=pendulum.datetime(2026, 1, 1, tz="Europe/Samara"),
+    schedule="0 10 * * *",
     catchup=False,
     max_active_runs=1,
     tags=["fdp", "ssh"],
@@ -100,6 +100,7 @@ with DAG(
     },
     params={
         "etl_image_tag": Param(
+            default="e30c51fe8ab3",
             type="string",
             pattern="^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$",
             title="ETL image tag",

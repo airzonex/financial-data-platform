@@ -82,10 +82,15 @@ def test_finalize_requires_successful_upstream() -> None:
 def test_dag_configuration() -> None:
     assert dag.dag_id == "financial_data_ssh"
     assert dag.start_date is not None
-    assert dag.start_date.date() == date(2026, 1, 1)
+    assert dag.timezone.name == "Europe/Samara"
+    assert (
+        dag.start_date.astimezone(dag.timezone).date()
+        == date(2026, 1, 1)
+    )
     assert dag.catchup is False
-    assert dag.schedule is None
+    assert dag.schedule == "0 10 * * *"
     assert dag.max_active_runs == 1
+    assert dag.params["etl_image_tag"] == "e30c51fe8ab3"
 
 
 def test_etl_tasks_use_ssh() -> None:
