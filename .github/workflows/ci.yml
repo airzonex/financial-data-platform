@@ -134,7 +134,6 @@ jobs:
       MINIO_CONSOLE_PORT: 9001
       AIRFLOW_UID: 50000
       AIRFLOW_ADMIN_USERNAME: admin
-      AIRFLOW_ADMIN_PASSWORD: admin
       AIRFLOW_FERNET_KEY: "HW5rPGPCgbzgSImM9EBrWELw_rWNsyocqTPG55PzaIc="
       AIRFLOW_SECRET_KEY: "ci-secret-key"
       AIRFLOW_JWT_SECRET_KEY: "ci-jwt-secret-key"
