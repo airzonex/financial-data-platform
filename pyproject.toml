@@ -36,3 +36,6 @@ mypy_path = "src"
 files = ["src"]
 explicit_package_bases = true
 check_untyped_defs = true
+
+[tool.pytest.ini_options]
+pythonpath = ["tests"]

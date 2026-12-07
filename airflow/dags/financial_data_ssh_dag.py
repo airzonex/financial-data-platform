@@ -101,7 +101,7 @@ with DAG(
     params={
         "etl_image_tag": Param(
             type="string",
-            pattern="^[a-zA-A0-9_][a-zA-Z0-9_.-]{0,127}$",
+            pattern="^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$",
             title="ETL image tag",
             description="An existing financial-etl image tag on fdp-etl",
         ),

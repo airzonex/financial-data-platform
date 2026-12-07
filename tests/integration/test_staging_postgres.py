@@ -397,7 +397,22 @@ def test_rgbi_load_does_not_load_rows_if_one_file_is_incorrect(
     data_by_object_name = {
         part0_ok: _make_content([['SNDX', 'RGBI', '2014-01-05', 100.5, 'RUB']]),
         part1_ok: _make_content([['SNDX', 'RGBI', '2014-01-06', 101, 'RUB']]),
-        part2_broken: _make_content([])
+        part2_broken: json.dumps({
+            "history": {
+                "columns": [
+                    "BOARDID",
+                    "SECID",
+                    "TRADEDATE",
+                    "CLOSE",
+                    "CURRENCYID",
+                ],
+                "data": [],
+            },
+            "history.cursor": {
+                "columns": ["INDEX", "TOTAL", "PAGESIZE"],
+                "data": [[2, 3, 1]],
+            },
+        }).encode(),
     }
 
     def _get_content(**kwargs):
