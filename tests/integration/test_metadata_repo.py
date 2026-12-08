@@ -1981,3 +1981,99 @@ def test_finalize_empty_pipeline_preserves_watermarks(
         ).fetchone()
 
     assert repeated_pipeline == original_pipeline
+
+
+@pytest.mark.parametrize(
+    ("step_name", "step_type"),
+    [
+        ("ingestion_rgbi", "ingestion"),
+        ("staging_rgbi", "staging"),
+        ("dbt_build", "transformation"),
+    ],
+)
+def test_recovery_allows_retry_and_rejects_stale_attempt(
+    step_name,
+    step_type,
+) -> None:
+    repo = MetadataRepository(TEST_DB_CONN_STR)
+    pipeline = repo.get_or_create_pipeline_run(
+        PIPELINE_NAME,
+        f"test-recovery-{uuid4()}",
+    )
+
+    first = repo.claim_pipeline_step(
+        pipeline.pipeline_run_id,
+        step_name=step_name,
+        step_type=step_type,
+    )
+    assert first.attempt_id is not None
+
+    repo.recover_interrupted_step(
+        step_id=first.step_id,
+        attempt_id=first.attempt_id,
+        reason="Test worker has been stopped",
+    )
+
+    with psycopg.connect(TEST_DB_CONN_STR) as conn:
+        recovered = conn.execute(
+            """
+            SELECT status, attempt_id, attempt_count,
+                   finished_at, error
+            FROM metadata.pipeline_steps
+            WHERE id = %s
+            """,
+            (first.step_id,),
+        ).fetchone()
+
+    assert recovered is not None
+    assert recovered[:3] == ("error", first.attempt_id, 1)
+    assert recovered[3] is not None
+    assert recovered[4] == (
+        "Operator recovery: Test worker has been stopped"
+    )
+
+    second = repo.claim_pipeline_step(
+        pipeline.pipeline_run_id,
+        step_name=step_name,
+        step_type=step_type,
+    )
+
+    assert second.step_id == first.step_id
+    assert second.attempt_id is not None
+    assert second.attempt_id != first.attempt_id
+    assert not second.already_completed
+
+    # a repeated command targeting the old attempt must fail
+    with pytest.raises(ValueError, match="is not running under"):
+        repo.recover_interrupted_step(
+            step_id=first.step_id,
+            attempt_id=first.attempt_id,
+            reason="Repeated recovery command",
+        )
+
+    # the old worker cannot complete the replacement attempt eather
+    with pytest.raises(ValueError, match="is not running under"):
+        repo.finish_claimed_step(
+            step_id=first.step_id,
+            attempt_id=first.attempt_id,
+            status="success",
+        )
+
+    with psycopg.connect(TEST_DB_CONN_STR) as conn:
+        current = conn.execute(
+            """
+            SELECT status, attempt_id, attempt_count,
+                   finished_at, error
+            FROM metadata.pipeline_steps
+            WHERE id = %s
+            """,
+            (second.step_id,),
+        ).fetchone()
+
+    assert current == (
+        "running",
+        second.attempt_id,
+        2,
+        None,
+        None,
+    )

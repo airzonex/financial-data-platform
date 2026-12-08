@@ -12,6 +12,7 @@ from financial_data.config import (
     RGBI_DATASET,
 )
 from financial_data.ingestion import IngestionMetrics
+from financial_data.locking import dbt_build_lock
 from financial_data.staging import StagingMetrics
 
 DEFAULT_DATE_START = date(2014, 1, 1)
@@ -965,6 +966,69 @@ class MetadataRepository:
                     records_in,
                     records_out,
                     error,
+                    step_id,
+                    attempt_id,
+                ),
+            )
+
+            if cur.rowcount != 1:
+                raise ValueError(
+                    f"Step {step_id} is not running under "
+                    f"attempt {attempt_id}"
+                )
+
+    def recover_interrupted_step(
+        self,
+        step_id: int,
+        attempt_id: UUID,
+        reason: str,
+    ) -> None:
+        """Mark an interrupted attempt as failed after its worker is stopped"""
+        reason = reason.strip()
+
+        if not reason:
+            raise ValueError("Recovery reason must not be empty")
+
+        with (
+            dbt_build_lock(self.connection_str),
+            psycopg.connect(self.connection_str) as conn,
+            conn.cursor() as cur,
+        ):
+            # follow the same lock order as claiming and staging:
+            # pipeline first, then step
+            cur.execute(
+                """
+                SELECT status
+                FROM metadata.pipeline_runs p
+                WHERE p.id = (
+                    SELECT pipeline_run_id
+                    FROM metadata.pipeline_steps
+                    WHERE id = %s
+                )
+                FOR UPDATE OF p
+                """,
+                (step_id,),
+            )
+            pipeline = cur.fetchone()
+
+            if pipeline is None:
+                raise ValueError(f"Step {step_id} does not exist")
+
+            if pipeline[0] != 'running':
+                raise ValueError("Recovery requires a running pipeline")
+
+            cur.execute(
+                """
+                UPDATE metadata.pipeline_steps
+                SET status = 'error',
+                    finished_at = now(),
+                    error = %s
+                WHERE id = %s
+                  AND attempt_id = %s
+                  AND status = 'running'
+                """,
+                (
+                    f"Operator recovery: {reason}",
                     step_id,
                     attempt_id,
                 ),
