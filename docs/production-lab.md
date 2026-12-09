@@ -255,6 +255,124 @@ Application log messages written to stderr can appear as WARNING entries in Airf
 
 ## Operations and recovery
 
+### Recovering an interrupted task
+
+Use this procedure when a worker has stopped but its step remains `running` in `metadata.pipeline_steps`.
+
+A long-running task is not necessarily interrupted. Do not recover a step based only on its age.
+
+#### 1. Prevent overlapping execution
+
+Pause the DAG and coordinate recovery with anyone who can trigger tasks manually.
+
+Pausing does not terminate tasks or containers already running. Before changing metadata, ensure that the affected Airflow task has stopped and will not launch another attempt during recovery. Check running, queued and retrying task instances.
+
+Do not clear the task or trigger a replacement DAG run yet.
+
+#### 2. Identify the exact step and worker
+
+Record the pipeline ID, step ID, attempt ID, step name and current status from PostgreSQL.
+
+For example, substituting the affected pipeline ID:
+
+```sql
+SELECT p.id AS pipeline_run_id,
+       p.status AS pipeline_status,
+       s.id AS step_id,
+       s.step_name,
+       s.status,
+       s.attempt_id,
+       s.attempt_count,
+       s.started_at,
+       s.finished_at,
+       s.error
+FROM metadata.pipeline_runs AS p
+JOIN metadata.pipeline_steps AS s
+  ON s.pipeline_run_id = p.id
+WHERE p.id = <pipeline_run_id>
+ORDER BY s.id;
+```
+
+On `fdp-etl`, list workers:
+
+```bash
+sudo -n docker ps --no-trunc \
+  --filter "label=fdp.application=financial-data"
+```
+
+Also inspect unfiltered `docker ps` for containers created before labels were added or started outside `run-etl.sh`.
+
+Inspect the candidate container's command and logs:
+
+```bash
+sudo -n docker inspect CONTAINER_ID \
+  --format '{{json .Config.Cmd}}'
+
+sudo -n docker logs --tail 100 CONTAINER_ID
+```
+
+Match the dataset or pipeline arguments and the logged attempt ID to the database record. Labels alone do not identify an attempt.
+
+Save relevant logs before stopping the worker: containers launched with `--rm` disappear after they exit.
+
+#### 3. Stop and verify the original worker
+
+If the identified worker is still running, stop that specific container:
+
+```bash
+sudo -n docker stop CONTAINER_ID
+```
+
+Confirm it has exited or was automatically removed, and check that no replacement worker has started.
+
+For dbt, also verify that no related database work remains active. An available advisory lock alone does not prove that a dbt subprocess or its PostgreSQL queries have stopped. If ownership of remaining work is unclear, investigate before recovery; do not terminate unrelated sessions.
+
+Read the step metadata again. If it has become `success`, do not recover it. If it is already `error`, ordinary retry may be sufficient.
+
+#### 4. Recover the exact running attempt
+
+On `fdp-etl`, use an installed image containing `recover-step`:
+
+```bash
+/home/airat/fdp/bin/run-etl.sh IMAGE_TAG recover-step \
+  --step-id STEP_ID \
+  --attempt-id ATTEMPT_UUID \
+  --reason "Explain the interruption and how worker shutdown was verified" \
+  --worker-stopped
+```
+
+Replace all uppercase placeholders with verified values.
+
+`--worker-stopped` is an operator declaration. It does not inspect or stop processes.
+
+Recovery changes the matching `running` attempt to `error`. It does not start another attempt or increment `attempt_count`.
+
+If recovery is rejected, inspect the current state and error. Do not bypass attempt checks or advisory locks with a manual SQL update.
+
+#### 5. Retry within the original pipeline
+
+After recovery, clear only the affected task instance in the original Airflow DAG run and resume scheduling. Include downstream failed or upstream-failed tasks only where required.
+
+Preserve the original pipeline and dataset IDs. Do not create a new DAG run as a substitute for retrying the interrupted step.
+
+Alternatively, rerun the original ETL command manually with the same IDs while Airflow execution remains controlled. Choose one retry path to avoid competing launches.
+
+Verify that:
+
+- The step ID is unchanged.
+- The replacement attempt has a new attempt ID.
+- `attempt_count` increases by one.
+- The step completes successfully.
+- Downstream processing and pipeline finalization complete.
+
+For dbt recovery, finish the original pipeline before allowing another pipeline to build the shared models.
+
+#### Recovery limitations
+
+The current step record retains only the latest attempt. A retry clears the previous error; preserve incident evidence separately.
+
+The completed container-interruption drill verifies recovery immediately after claiming a step. It does not establish recovery behavior for every possible interruption during external requests, staging writes or dbt execution.
+
 ### Interrupted-attempt recovery drill
 
 A controlled recovery drill was completed on 2026-12-09 using ETL image `financial-etl:d4836be4941d`.
