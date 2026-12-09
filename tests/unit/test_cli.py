@@ -5,6 +5,7 @@ from uuid import UUID
 import pytest
 
 from financial_data.cli import main
+from financial_data.locking import DbtBuildBusyError
 
 RECOVERY_ATTEMPT_ID = UUID("e1850485-7094-4adf-956f-cfd38d70419d")
 
@@ -109,3 +110,42 @@ def test_recovery_cli_rejects_invalid_argument(
     assert exc.value.code == 2
     settings_class.from_env.assert_not_called()
     repo_class.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        ValueError("Step 42 is not running under the requested attempt"),
+        DbtBuildBusyError("Another financial dbt build holds the lock"),
+    ]
+)
+def test_recovery_cli_propagates_repository_error(
+    failure: Exception,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr("sys.argv", recovery_arguments())
+
+    with (
+        patch("financial_data.cli.RuntimeSettings") as settings_class,
+        patch("financial_data.cli.MetadataRepository") as repo_class,
+    ):
+        settings_class.from_env.return_value.database_conninfo.return_value = (
+            "test-connection"
+        )
+
+        repo = repo_class.return_value
+        repo.recover_interrupted_step.side_effect = failure
+
+        with pytest.raises(type(failure)) as exc:
+            main()
+
+        assert exc.value == failure
+
+        repo.recover_interrupted_step.assert_called_once_with(
+            step_id=42,
+            attempt_id=RECOVERY_ATTEMPT_ID,
+            reason="Confirmed container stopped",
+        )
+
+    assert capsys.readouterr().out == ""
