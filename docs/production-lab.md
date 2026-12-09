@@ -253,6 +253,30 @@ sudo docker compose logs --tail=100 postgres minio
 
 Application log messages written to stderr can appear as WARNING entries in Airflow's SSH logs even when their original severity is INFO. Check the task outcome and actual message before interpreting them as failures.
 
+## Operations and recovery
+
+### Interrupted-attempt recovery drill
+
+A controlled recovery drill was completed on 2026-12-09 using ETL image `financial-etl:d4836be4941d`.
+
+The worker created a step claim and then waited without calling external APIs, writing staging data or running dbt. Its container was terminated with SIGKILL after the claim had committed.
+
+Observed results:
+
+- The container exited with code 137.
+- The step remained `running` in PostgreSQL.
+- `recover-step`, supplied with the exact attempt ID, a reason and `--worker-stopped`, changed the step to `error`.
+- Retrying reused the step ID, generated a new attempt ID and increased `attempt_count` from 1 to 2.
+- The replacement attempt completed successfully.
+
+The synthetic pipeline was closed with status `error` and an explanatory message because the metadata schema has no `cancelled` status. Its step metadata was retained.
+
+This verifies recovery after interruption immediately following a claim. It does not verify interruption during ingestion, staging writes or dbt execution.
+
+The `--worker-stopped` flag is an operator confirmation, not an automatic process check. Recovery requires confirming that the original worker and any remaining dbt work have stopped.
+
+Only the current attempt is retained in `pipeline_steps`. Retrying clears the previous error, so the recovery reason is not a permanent audit trail.
+
 ## Operational limitations
 
 - Deployment currently uses manual image transfer and DAG copying.
