@@ -2,6 +2,7 @@ import argparse
 import json
 import logging
 from dataclasses import asdict
+from uuid import UUID
 
 import psycopg
 
@@ -91,6 +92,33 @@ def prepare_dataset(pipeline_run_id: int, dataset: str) -> None:
     )
 
 
+def recover_step(
+    step_id: int,
+    attempt_id: UUID,
+    reason: str,
+) -> None:
+    settings = RuntimeSettings.from_env()
+    repository = MetadataRepository(settings.database_conninfo())
+
+    repository.recover_interrupted_step(
+        step_id=step_id,
+        attempt_id=attempt_id,
+        reason=reason,
+    )
+
+    print(
+        json.dumps(
+            {
+                "step_id": step_id,
+                "attempt_id": str(attempt_id),
+                "status": "error",
+                "action": "recovered",
+            }
+        ),
+        flush=True,
+    )
+
+
 def main() -> None:
     logging.basicConfig(
         level=logging.INFO,
@@ -153,7 +181,42 @@ def main() -> None:
         required=True
     )
 
+    recovery_parser = commands.add_parser(
+        "recover-step",
+        help="Mark an interrupted attempt as failed after stopping its worker",
+    )
+    recovery_parser.add_argument(
+        "--step-id",
+        type=int,
+        required=True,
+    )
+    recovery_parser.add_argument(
+        "--attempt-id",
+        type=UUID,
+        required=True,
+    )
+    recovery_parser.add_argument(
+        "--reason",
+        required=True,
+    )
+    recovery_parser.add_argument(
+        "--worker-stopped",
+        action="store_true",
+        required=True,
+        help="Confirm the original worker and any remaining dbt work have stopped",
+    )
+
     args = parser.parse_args()
+
+    if args.command == "recover-step":
+        if args.step_id <= 0:
+            recovery_parser.error("--step-id must be positive")
+
+        args.reason = args.reason.strip()
+
+        if not args.reason:
+            recovery_parser.error("--reason must not be empty")
+
 
     if args.command == "check-connections":
         check_connections()
@@ -192,15 +255,21 @@ def main() -> None:
             pipeline_run_id=args.pipeline_run_id,
             settings=RuntimeSettings.from_env(),
         )
-        print(json.dumps(
-            {
-                "pipeline_run_id": args.pipeline_run_id,
-                "status": "success",
-                "watermarks": watermarks,
-            }
+        print(
+            json.dumps(
+                {
+                    "pipeline_run_id": args.pipeline_run_id,
+                    "status": "success",
+                    "watermarks": watermarks,
+                }
+            )
         )
-    )
-
+    elif args.command == "recover-step":
+        recover_step(
+            step_id=args.step_id,
+            attempt_id=args.attempt_id,
+            reason=args.reason,
+        )
 
 
 if __name__ == "__main__":
