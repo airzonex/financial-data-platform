@@ -2077,3 +2077,157 @@ def test_recovery_allows_retry_and_rejects_stale_attempt(
         None,
         None,
     )
+
+
+def test_recovery_rejects_completed_step() -> None:
+    repo = MetadataRepository(TEST_DB_CONN_STR)
+    pipeline = repo.get_or_create_pipeline_run(
+        PIPELINE_NAME,
+        f"test-recovery-completed-{uuid4()}",
+    )
+    claim = repo.claim_pipeline_step(
+        pipeline.pipeline_run_id,
+        step_name="ingestion_rgbi",
+        step_type="ingestion",
+    )
+    assert claim.attempt_id is not None
+
+    repo.finish_claimed_step(
+        step_id=claim.step_id,
+        attempt_id=claim.attempt_id,
+        status="success",
+    )
+
+    query = """
+        SELECT status, attempt_id, attempt_count, finished_at, error
+        FROM metadata.pipeline_steps
+        WHERE id = %s
+    """
+
+    with psycopg.connect(TEST_DB_CONN_STR) as conn:
+        before = conn.execute(query, (claim.step_id,)).fetchone()
+
+    assert before is not None
+    assert before[0] == "success"
+    assert before[3] is not None
+
+    with pytest.raises(ValueError, match="is not running under"):
+        repo.recover_interrupted_step(
+            step_id=claim.step_id,
+            attempt_id=claim.attempt_id,
+            reason="This step must remain unchanged"
+        )
+
+    with psycopg.connect(TEST_DB_CONN_STR) as conn:
+        after = conn.execute(query, (claim.step_id,)).fetchone()
+
+    assert before == after
+
+
+def test_recovery_rejects_when_dbt_lock_is_held() -> None:
+    repo = MetadataRepository(TEST_DB_CONN_STR)
+    pipeline = repo.get_or_create_pipeline_run(
+        PIPELINE_NAME,
+        f"test-recovery-lock-{uuid4()}",
+    )
+    claim = repo.claim_pipeline_step(
+        pipeline.pipeline_run_id,
+        step_name="dbt_build",
+        step_type="transformation",
+    )
+    assert claim.attempt_id is not None
+
+    with (
+        dbt_build_lock(TEST_DB_CONN_STR),
+        pytest.raises(
+            DbtBuildBusyError,
+            match="Another financial dbt build",
+        ),
+    ):
+        repo.recover_interrupted_step(
+            step_id=claim.step_id,
+            attempt_id=claim.attempt_id,
+            reason="Recovery must not proceed",
+        )
+
+    with psycopg.connect(TEST_DB_CONN_STR) as conn:
+        state = conn.execute(
+            """
+            SELECT status, attempt_id, attempt_count,
+                   finished_at, error
+            FROM metadata.pipeline_steps
+            WHERE id = %s
+            """,
+            (claim.step_id,),
+        ).fetchone()
+
+    assert state == (
+        "running",
+        claim.attempt_id,
+        1,
+        None,
+        None,
+    )
+
+    # once the lock is released, the same recovery can proceed
+    repo.recover_interrupted_step(
+        step_id=claim.step_id,
+        attempt_id=claim.attempt_id,
+        reason="Test worker has been stopped",
+    )
+
+    with psycopg.connect(TEST_DB_CONN_STR) as conn:
+        recovered = conn.execute(
+            """
+            SELECT status
+            FROM metadata.pipeline_steps
+            WHERE id = %s
+            """,
+            (claim.step_id,),
+        ).fetchone()
+
+    assert recovered == ("error",)
+
+
+@pytest.mark.parametrize("reason", ["", "   ", "\n\t"])
+def test_recovery_rejects_empty_reason(reason: str) -> None:
+    repo = MetadataRepository(TEST_DB_CONN_STR)
+    pipeline = repo.get_or_create_pipeline_run(
+        PIPELINE_NAME,
+        f"test-recovery-empty-reason-{uuid4()}",
+    )
+    claim = repo.claim_pipeline_step(
+        pipeline.pipeline_run_id,
+        step_name="staging_rgbi",
+        step_type="staging",
+    )
+    assert claim.attempt_id is not None
+
+    with pytest.raises(
+        ValueError,
+        match="Recovery reason must not be empty",
+    ):
+        repo.recover_interrupted_step(
+            step_id=claim.step_id,
+            attempt_id=claim.attempt_id,
+            reason=reason,
+        )
+
+    with psycopg.connect(TEST_DB_CONN_STR) as conn:
+        state = conn.execute(
+            """
+            SELECT status, attempt_id, attempt_count,
+                   finished_at, error
+            FROM metadata.pipeline_steps
+            WHERE id = %s
+            """,
+            (claim.step_id,),
+        ).fetchone()
+
+    assert state == (
+        "running",
+        claim.attempt_id,
+        1,
+        None,
+        None,
+    )
