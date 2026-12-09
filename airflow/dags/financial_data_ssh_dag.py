@@ -100,7 +100,7 @@ with DAG(
     },
     params={
         "etl_image_tag": Param(
-            default="e30c51fe8ab3",
+            default="d4836be4941d",
             type="string",
             pattern="^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$",
             title="ETL image tag",

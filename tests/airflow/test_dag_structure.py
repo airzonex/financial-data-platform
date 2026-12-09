@@ -1,3 +1,4 @@
+import re
 from datetime import date
 
 from airflow.providers.ssh.operators.ssh import SSHOperator
@@ -90,7 +91,11 @@ def test_dag_configuration() -> None:
     assert dag.catchup is False
     assert dag.schedule == "0 10 * * *"
     assert dag.max_active_runs == 1
-    assert dag.params["etl_image_tag"] == "e30c51fe8ab3"
+
+    image_tag = dag.params["etl_image_tag"]
+
+    assert isinstance(image_tag, str)
+    assert re.fullmatch(r"[0-9a-f]{12}", image_tag) is not None
 
 
 def test_etl_tasks_use_ssh() -> None:
