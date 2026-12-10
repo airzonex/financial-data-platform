@@ -5,5 +5,6 @@ RUN pip install --no-cache-dir \
     apache-airflow-providers-ssh \
     apache-airflow-providers-postgres \
     apache-airflow-providers-fab \
+    apache-airflow-providers-telegram \
     --constraint "${HOME}/constraints.txt" \
     && pip check

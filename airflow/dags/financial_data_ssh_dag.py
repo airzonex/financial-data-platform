@@ -6,6 +6,7 @@ from datetime import date, timedelta
 import pendulum
 from airflow.providers.ssh.operators.ssh import SSHOperator
 from airflow.sdk import DAG, Param, task
+from fdp_alerts import notify_task_failure
 
 
 @task(multiple_outputs=False)
@@ -107,6 +108,9 @@ with DAG(
             description="An existing financial-etl image tag on fdp-etl",
         ),
     },
+    default_args={
+        "on_failure_callback": notify_task_failure,
+    }
 ) as dag:
     start_run = SSHOperator(
         task_id="start_run",

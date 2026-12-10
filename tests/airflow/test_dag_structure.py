@@ -2,6 +2,7 @@ import re
 from datetime import date
 
 from airflow.providers.ssh.operators.ssh import SSHOperator
+from fdp_alerts import notify_task_failure
 from test_utils import load_dag
 
 dag = load_dag()
@@ -128,3 +129,12 @@ def test_metadata_commands_publish_stdout_to_xcom() -> None:
         assert task.do_xcom_push == (
             task_id in expected_xcom_tasks
         )
+
+
+def test_all_tasks_have_failure_callback() -> None:
+    assert dag.tasks
+
+    for task in dag.tasks:
+        assert task.on_failure_callback == [
+            notify_task_failure
+        ], task.task_id
