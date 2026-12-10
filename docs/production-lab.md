@@ -395,6 +395,26 @@ The `--worker-stopped` flag is an operator confirmation, not an automatic proces
 
 Only the current attempt is retained in `pipeline_steps`. Retrying clears the previous error, so the recovery reason is not a permanent audit trail.
 
+### Telegram failure alerts
+
+The financial SSH DAG configures `notify_task_failure` through task `default_args`. Alerts are sent when a task reaches the failed state after exhausting any configured retries.
+
+The callback uses the Airflow connection `fdp_telegram`:
+
+- Connection type: Telegram
+- Host: destination chat ID
+- Password: bot token
+
+Credentials are configured separately in Airflow and must not be committed to Git.
+
+The deployed Airflow image is `financial-airflow:3.3.1-ssh.2`, with Telegram provider 4.9.6. Both the DAG file and its helper, `fdp_alerts.py`, must be deployed to the Airflow DAG directory.
+
+Alerts include the DAG ID, task ID, run ID, map index and task-log URL. Exception text is not included. Log links use the lab's configured Airflow address and require the laptop's SSH tunnel.
+
+The manually triggered `telegram_alert_smoke` DAG verified delivery after its second failed attempt. Its failed status is intentional. Keep this DAG paused when it is not being used.
+
+Callback errors should be investigated in the DAG processor logs. These alerts depend on Airflow and Telegram connectivity; they do not provide independent monitoring of a stopped VM or an unavailable Airflow deployment.
+
 ## Operational limitations
 
 - Deployment currently uses manual image transfer and DAG copying.
