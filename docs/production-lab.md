@@ -423,6 +423,8 @@ See [MinIO backup and restore](minio-backup-and-restore.md) for raw-object backu
 
 See [Airflow backup and restore](airflow-backup-and-restore.md) for metadata and configuration backups and the verified Fernet recovery check.
 
+See [Storage and ETL configuration backup](configuration-backup-and-restore.md) for configuration archives and recovery prerequisites.
+
 ## Operational limitations
 
 - Deployment currently uses manual image transfer and DAG copying.
