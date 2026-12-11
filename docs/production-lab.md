@@ -425,6 +425,8 @@ See [Airflow backup and restore](airflow-backup-and-restore.md) for metadata and
 
 See [Storage and ETL configuration backup](configuration-backup-and-restore.md) for configuration archives and recovery prerequisites.
 
+See [Combined recovery drill](combined-recovery-drill.md) for restoration of the paired PostgreSQL/MinIO backups and application checks.
+
 ## Operational limitations
 
 - Deployment currently uses manual image transfer and DAG copying.
