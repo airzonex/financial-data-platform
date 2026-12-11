@@ -1,0 +1,83 @@
+name: fdp-recovery
+
+services:
+  postgres:
+    image: fdp-recovery-postgres:20261211
+    pull_policy: never
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${RECOVERY_POSTGRES_PASSWORD:?Set password}
+      POSTGRES_DB: financial
+      FDP_APP_PASSWORD: ${RECOVERY_APP_PASSWORD:?Set application password}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    shm_size: 128mb
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d financial"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  minio-permissions:
+    image: fdp-recovery-minio-client:20261211
+    pull_policy: never
+    user: "0:0"
+    network_mode: none
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        chown 65532:65532 /data
+        chmod 0750 /data
+    volumes:
+      - minio_data:/data
+    restart: "no"
+
+  minio:
+    image: fdp-recovery-minio:20261211
+    pull_policy: never
+    user: "65532:65532"
+    environment:
+      MINIO_ROOT_USER: recovery_admin
+      MINIO_ROOT_PASSWORD: ${RECOVERY_MINIO_PASSWORD:?Set password}
+    command: ["server", "/data", "--console-address", ":9001"]
+    volumes:
+      - minio_data:/data
+    depends_on:
+      minio-permissions:
+        condition: service_completed_successfully
+
+  mc:
+    image: fdp-recovery-minio-client:20261211
+    pull_policy: never
+    profiles: ["tools"]
+    environment:
+      MINIO_ROOT_USER: recovery_admin
+      MINIO_ROOT_PASSWORD: ${RECOVERY_MINIO_PASSWORD:?Set password}
+      MINIO_APP_USER: fdp_ingestion
+      MINIO_APP_PASSWORD: ${RECOVERY_MINIO_APP_PASSWORD:?Set application password}
+    entrypoint: ["/bin/sh"]
+    volumes:
+      - ../storage/minio-init:/init:ro
+
+  etl:
+    image: financial-etl:d4836be4941d
+    pull_policy: never
+    profiles: ["tools"]
+    environment:
+      DBT_HOST: postgres
+      DBT_PORT: "5432"
+      DBT_DBNAME: financial
+      DBT_USER: fdp_app
+      DBT_PASSWORD: ${RECOVERY_APP_PASSWORD:?Set application password}
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: fdp_ingestion
+      MINIO_SECRET_KEY: ${RECOVERY_MINIO_APP_PASSWORD:?Set application password}
+      MINIO_SECURE: "false"
+
+volumes:
+  postgres_data:
+  minio_data:
+
+networks:
+  default:
+    internal: true
