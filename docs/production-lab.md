@@ -415,6 +415,10 @@ The manually triggered `telegram_alert_smoke` DAG verified delivery after its se
 
 Callback errors should be investigated in the DAG processor logs. These alerts depend on Airflow and Telegram connectivity; they do not provide independent monitoring of a stopped VM or an unavailable Airflow deployment.
 
+### Backup and restore
+
+See [PostgreSQL backup and restore](backup-and-restore.md) for backup commands, restore steps and the completed drill.
+
 ## Operational limitations
 
 - Deployment currently uses manual image transfer and DAG copying.
