@@ -421,6 +421,8 @@ See [PostgreSQL backup and restore](postgres-backup-and-restore.md) for backup c
 
 See [MinIO backup and restore](minio-backup-and-restore.md) for raw-object backups and the verified restore drill.
 
+See [Airflow backup and restore](airflow-backup-and-restore.md) for metadata and configuration backups and the verified Fernet recovery check.
+
 ## Operational limitations
 
 - Deployment currently uses manual image transfer and DAG copying.
