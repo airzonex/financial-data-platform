@@ -417,7 +417,9 @@ Callback errors should be investigated in the DAG processor logs. These alerts d
 
 ### Backup and restore
 
-See [PostgreSQL backup and restore](backup-and-restore.md) for backup commands, restore steps and the completed drill.
+See [PostgreSQL backup and restore](postgres-backup-and-restore.md) for backup commands, restore steps and the completed drill.
+
+See [MinIO backup and restore](minio-backup-and-restore.md) for raw-object backups and the verified restore drill.
 
 ## Operational limitations
 
