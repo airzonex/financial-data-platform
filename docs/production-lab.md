@@ -417,15 +417,20 @@ Callback errors should be investigated in the DAG processor logs. These alerts d
 
 ### Backup and restore
 
-See [PostgreSQL backup and restore](postgres-backup-and-restore.md) for backup commands, restore steps and the completed drill.
+#### Component backups
 
-See [MinIO backup and restore](minio-backup-and-restore.md) for raw-object backups and the verified restore drill.
+- [PostgreSQL backup and restore](postgres-backup-and-restore.md) — database backups, restoration and data integrity verification.
+- [MinIO backup and restore](minio-backup-and-restore.md) — raw-object backups, restoration and checksum verification.
+- [Airflow backup and restore](airflow-backup-and-restore.md) — metadata database, configuration, SSH keys and Fernet recovery verification.
+- [Storage and ETL configuration backup](configuration-backup-and-restore.md) — configuration archives and recovery prerequisites.
 
-See [Airflow backup and restore](airflow-backup-and-restore.md) for metadata and configuration backups and the verified Fernet recovery check.
+#### Backup automation
 
-See [Storage and ETL configuration backup](configuration-backup-and-restore.md) for configuration archives and recovery prerequisites.
+- [Scheduled PostgreSQL and MinIO backups](scheduled-storage-backups.md) — coordinated backups, metadata consistency checks, systemd scheduling and automatic retries.
 
-See [Combined recovery drill](combined-recovery-drill.md) for restoration of the paired PostgreSQL/MinIO backups and application checks.
+#### Disaster recovery
+
+- [Combined recovery drill](combined-recovery-drill.md) — isolated restoration of PostgreSQL and MinIO backups, cross-system consistency checks and application-level validation.
 
 ## Operational limitations
 

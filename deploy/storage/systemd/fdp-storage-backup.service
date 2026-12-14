@@ -1,0 +1,15 @@
+[Unit]
+Description=Back up financial PostgreSQL and MinIO together
+Wants=docker.service
+After=docker.service
+StartLimitIntervalSec=2h
+StartLimitBurst=3
+
+[Service]
+Type=oneshot
+User=airat
+WorkingDirectory=/home/airat/fdp/deploy/storage
+ExecStart=/usr/bin/bash ./backup-pair.sh
+TimeoutStartSec=30min
+Restart=on-failure
+RestartSec=5min
