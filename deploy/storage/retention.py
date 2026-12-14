@@ -1,11 +1,12 @@
-"""Read-only planner for the backup-pair.sh layout (Linux, Python 3.12)."""
+"""Plan retention or reversibly quarantine a named pair. Default is read-only."""
 
 import argparse
 import fcntl
 import hashlib
 import re
 import sys
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import Enum
@@ -115,25 +116,44 @@ def validate_pair(
     return BackupPair(pair.name, created, root / lines[0], root / lines[1])
 
 
-def discover_pairs(root: Path, now: datetime) -> tuple[list[BackupPair], list[str]]:
-    """Read the inventory under the backup lock and separate incomplete pairs."""
+@contextmanager
+def backup_lock(root: Path, *, exclusive: bool) -> Iterator[None]:
     pairs = directory(directory(root) / "pairs")
-    valid = []
-    review = []
-    seen: set[str] = set()
+    mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
     with regular(pairs / ".lock").open("rb") as lock:
-        fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        for pair in sorted(pairs.iterdir(), reverse=True):
-            if pair.name == ".lock":
+        fcntl.flock(lock, mode | fcntl.LOCK_NB)
+        yield
+
+
+def discover_pairs(
+    root: Path, now: datetime
+) -> tuple[list[BackupPair], list[str], list[BackupPair]]:
+    """Caller holds the lock. Check references across both directories."""
+    valid: list[BackupPair] = []
+    review: list[str] = []
+    quarantined: list[BackupPair] = []
+    seen: set[str] = set()
+    names: set[str] = set()
+    for folder, target in (("pairs", valid), ("quarantine", quarantined)):
+        parent = root / folder
+        if folder == "quarantine" and not parent.is_symlink() and not parent.exists():
+            continue
+        for pair in sorted(directory(parent).iterdir(), reverse=True):
+            if folder == "pairs" and pair.name == ".lock":
                 continue
             created = timestamp(pair.name, "pair-")
+            if pair.name in names:
+                raise ValueError(f"Duplicate pair in both directories: {pair.name}")
+            names.add(pair.name)
             if incomplete(directory(pair)):
+                if folder == "quarantine":
+                    raise ValueError(f"Incomplete quarantined pair {pair.name}")
                 review.append(pair.name)
                 continue
             if created > now:
                 raise ValueError(f"Future timestamp in {pair}")
-            valid.append(validate_pair(root, pair, seen, created))
-    return valid, review
+            target.append(validate_pair(root, pair, seen, created))
+    return valid, review, quarantined
 
 
 def calculate_retention(
@@ -176,17 +196,58 @@ def format_report(
 
 
 def plan(root: Path, now: datetime) -> list[str]:
-    valid, review = discover_pairs(root, now)
+    with backup_lock(root, exclusive=False):
+        valid, review, quarantined = discover_pairs(root, now)
     decisions = calculate_retention(valid, now)
-    return format_report(decisions, review)
+    report = format_report(decisions, review)
+    return [f"QUARANTINED {pair.name}" for pair in quarantined] + report
+
+
+def move_pair(root: Path, name: str, now: datetime, *, restore: bool) -> str:
+    """Move only the pair directory. Both payloads stay in their original paths."""
+    timestamp(name, "pair-")
+    with backup_lock(root, exclusive=True):
+        valid, review, quarantined = discover_pairs(root, now)
+        if review:
+            raise ValueError("Review incomplete pairs before moving any pair")
+
+        active = root / "pairs" / name
+        held = root / "quarantine" / name
+        if restore:
+            if not any(pair.name == name for pair in quarantined):
+                raise ValueError(f"Pair is not quarantined: {name}")
+            source, destination = held, active
+        else:
+            decisions = calculate_retention(valid, now)
+            if not any(
+                d.pair.name == name and d.reason is Reason.EXPIRED for d in decisions
+            ):
+                raise ValueError(f"Pair is not eligible: {name}")
+            held.parent.mkdir(mode=0o700, exist_ok=True)
+            source, destination = active, held
+
+        # A single rename is atomic on the same filesystem. Never fall back to copying.
+        if destination.is_symlink() or destination.exists():
+            raise ValueError(f"Destination already exists: {destination}")
+        source.rename(destination)
+        return f"RESTORED {name}" if restore else f"QUARANTINED {name}"
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path.home() / "fdp/backups")
+    actions = parser.add_mutually_exclusive_group()
+    actions.add_argument("--quarantine", metavar="PAIR", help="Move one expired pair out of the active inventory")
+    actions.add_argument("--restore-pair", metavar="PAIR", help="Return one quarantined pair to the active inventory")
     args = parser.parse_args()
     try:
-        results = plan(args.root, datetime.now(UTC))
+        now = datetime.now(UTC)
+        if args.quarantine is not None or args.restore_pair is not None:
+            restore = args.restore_pair is not None
+            name = args.restore_pair if restore else args.quarantine
+            print(move_pair(args.root, name, now, restore=restore))
+            return 0
+        results = plan(args.root, now)
     except BlockingIOError:
         print("BUSY backup lock held, retry later", file=sys.stderr)
         return 1

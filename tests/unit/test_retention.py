@@ -4,8 +4,9 @@ import unittest
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
-from deploy.storage.retention import plan
+from deploy.storage.retention import move_pair, plan
 
 NOW = datetime(2026, 12, 14, 12, tzinfo=UTC)
 
@@ -102,4 +103,92 @@ class RetentionTests(unittest.TestCase):
     def test_snapshots(self) -> None:
         (self.pair(1) / "after.txt").write_bytes(b"changed")
         with self.assertRaises(ValueError):
+            plan(self.root, NOW)
+
+    def expired_pair(self) -> Path:
+        for i in range(7):
+            self.pair(i)
+        return self.pair(30)
+
+    def test_quarantine_round_trip(self) -> None:
+        pair = self.expired_pair()
+        members = (pair / "members.txt").read_text(encoding="utf-8").splitlines()
+        original = plan(self.root, NOW)
+        self.assertFalse((self.root / "quarantine").exists())
+        move_pair(self.root, pair.name, NOW, restore=False)
+        self.assertFalse(pair.exists())
+        self.assertTrue(all((self.root / member).is_dir() for member in members))
+        report = plan(self.root, NOW)
+        self.assertIn(f"QUARANTINED {pair.name}", report)
+        self.assertIn("valid=7 keep=7 would_expire=0", report[-1])
+        move_pair(self.root, pair.name, NOW, restore=True)
+        self.assertEqual(plan(self.root, NOW), original)
+
+    def test_protect_minimum(self) -> None:
+        pair = self.pair(30)
+        with self.assertRaisesRegex(ValueError, "not eligible"):
+            move_pair(self.root, pair.name, NOW, restore=False)
+        self.assertTrue(pair.exists())
+
+    def test_protect_recent(self) -> None:
+        self.expired_pair()
+        pair = self.pair(14)
+        with self.assertRaisesRegex(ValueError, "not eligible"):
+            move_pair(self.root, pair.name, NOW, restore=False)
+
+    def test_review_blocks_move(self) -> None:
+        pair = self.expired_pair()
+        (self.pair(10) / "INCOMPLETE").touch()
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            move_pair(self.root, pair.name, NOW, restore=False)
+        self.assertTrue(pair.exists())
+
+    def test_shared_lock_blocks_move(self) -> None:
+        pair = self.expired_pair()
+        with (self.pairs / ".lock").open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH)
+            with self.assertRaises(BlockingIOError):
+                move_pair(self.root, pair.name, NOW, restore=False)
+
+    def test_quarantine_symlink(self) -> None:
+        pair = self.expired_pair()
+        (self.root / "quarantine").symlink_to(self.root)
+        with self.assertRaises(ValueError):
+            move_pair(self.root, pair.name, NOW, restore=False)
+        self.assertTrue(pair.exists())
+
+    def test_interruption_before_rename(self) -> None:
+        pair = self.expired_pair()
+        original = plan(self.root, NOW)
+        with patch.object(Path, "rename", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            move_pair(self.root, pair.name, NOW, restore=False)
+        self.assertEqual(plan(self.root, NOW), original)
+
+    def test_interruption_after_rename(self) -> None:
+        pair = self.expired_pair()
+        rename = Path.rename
+
+        def interrupted(source: Path, destination: Path) -> None:
+            rename(source, destination)
+            raise KeyboardInterrupt
+
+        with patch.object(Path, "rename", interrupted), self.assertRaises(KeyboardInterrupt):
+            move_pair(self.root, pair.name, NOW, restore=False)
+        self.assertIn(f"QUARANTINED {pair.name}", plan(self.root, NOW))
+        move_pair(self.root, pair.name, NOW, restore=True)
+        self.assertTrue(pair.exists())
+
+    def test_duplicate_pair_cannot_replace_destination(self) -> None:
+        pair = self.expired_pair()
+        (self.root / "quarantine" / pair.name).mkdir(parents=True)
+        with self.assertRaisesRegex(ValueError, "Duplicate pair"):
+            move_pair(self.root, pair.name, NOW, restore=False)
+        self.assertTrue(pair.exists())
+
+    def test_quarantine_member_reuse(self) -> None:
+        pair = self.expired_pair()
+        manifest = (pair / "members.txt").read_bytes()
+        move_pair(self.root, pair.name, NOW, restore=False)
+        (self.pair(8) / "members.txt").write_bytes(manifest)
+        with self.assertRaisesRegex(ValueError, "Shared backup member"):
             plan(self.root, NOW)
