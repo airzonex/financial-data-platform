@@ -5,12 +5,35 @@ import fcntl
 import hashlib
 import re
 import sys
+from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from enum import Enum
 from pathlib import Path
 
 AGE = timedelta(days=14)
 MIN_PAIRS = 7
 SUFFIX = r"([0-9]{8}T[0-9]{6}Z)-[A-Za-z0-9]{6}"
+
+
+@dataclass(frozen=True)
+class BackupPair:
+    name: str
+    created_at: datetime
+    postgres: Path
+    minio: Path
+
+
+class Reason(Enum):
+    WITHIN_RETENTION = "within_retention"
+    MINIMUM_COUNT = "minimum_count"
+    EXPIRED = "expired"
+
+
+@dataclass(frozen=True)
+class RetentionDecision:
+    pair: BackupPair
+    reason: Reason
 
 
 def timestamp(name: str, prefix: str) -> datetime:
@@ -72,7 +95,9 @@ def verify_member(member: Path, *, postgres: bool) -> None:
         raise ValueError(f"Files missing from checksum manifest in {member}")
 
 
-def validate_pair(root: Path, pair: Path, seen: set[str]) -> None:
+def validate_pair(
+    root: Path, pair: Path, seen: set[str], created: datetime
+) -> BackupPair:
     before = regular(pair / "before.txt").read_bytes()
     if not before or before != regular(pair / "after.txt").read_bytes():
         raise ValueError(f"Invalid metadata snapshots in {pair}")
@@ -87,9 +112,11 @@ def validate_pair(root: Path, pair: Path, seen: set[str]) -> None:
         member = root / name
         directory(member.parent)
         verify_member(directory(member), postgres=prefix.startswith("postgres/"))
+    return BackupPair(pair.name, created, root / lines[0], root / lines[1])
 
 
-def plan(root: Path, now: datetime) -> list[str]:
+def discover_pairs(root: Path, now: datetime) -> tuple[list[BackupPair], list[str]]:
+    """Read the inventory under the backup lock and separate incomplete pairs."""
     pairs = directory(directory(root) / "pairs")
     valid = []
     review = []
@@ -101,30 +128,57 @@ def plan(root: Path, now: datetime) -> list[str]:
                 continue
             created = timestamp(pair.name, "pair-")
             if incomplete(directory(pair)):
-                review.append(f"REVIEW {pair.name} reason=incomplete")
+                review.append(pair.name)
                 continue
             if created > now:
                 raise ValueError(f"Future timestamp in {pair}")
-            validate_pair(root, pair, seen)
-            valid.append((created, pair.name))
+            valid.append(validate_pair(root, pair, seen, created))
+    return valid, review
 
-    # Names sort by UTC timestamp. Equal timestamps never count as newer.
+
+def calculate_retention(
+    pairs: Sequence[BackupPair], now: datetime
+) -> list[RetentionDecision]:
+    """Evaluate validated pairs in newest-first order without filesystem access."""
+    ordered = sorted(pairs, key=lambda p: (p.created_at, p.name), reverse=True)
+    # Keep every pair tied with the seventh newest timestamp.
+    cutoff = ordered[MIN_PAIRS - 1].created_at if len(ordered) >= MIN_PAIRS else None
+    decisions = []
+    for pair in ordered:
+        if now - pair.created_at <= AGE:
+            reason = Reason.WITHIN_RETENTION
+        elif cutoff is None or pair.created_at >= cutoff:
+            reason = Reason.MINIMUM_COUNT
+        else:
+            reason = Reason.EXPIRED
+        decisions.append(RetentionDecision(pair, reason))
+    return decisions
+
+
+def format_report(
+    decisions: Sequence[RetentionDecision], review: Sequence[str]
+) -> list[str]:
     results = []
     eligible = 0
-    for created, name in valid:
-        if now - created <= AGE:
-            results.append(f"KEEP {name} reason=within_retention")
-        elif len(valid) <= MIN_PAIRS or valid[MIN_PAIRS - 1][0] <= created:
-            results.append(f"KEEP {name} reason=minimum_count")
-        else:
+    for decision in decisions:
+        name = decision.pair.name
+        if decision.reason is Reason.EXPIRED:
             results.append(f"WOULD_EXPIRE {name}")
             eligible += 1
-    results.extend(review)
+        else:
+            results.append(f"KEEP {name} reason={decision.reason.value}")
+    results.extend(f"REVIEW {name} reason=incomplete" for name in review)
     results.append(
-        f"SUMMARY valid={len(valid)} keep={len(valid) - eligible} "
+        f"SUMMARY valid={len(decisions)} keep={len(decisions) - eligible} "
         f"would_expire={eligible} review={len(review)}"
     )
     return results
+
+
+def plan(root: Path, now: datetime) -> list[str]:
+    valid, review = discover_pairs(root, now)
+    decisions = calculate_retention(valid, now)
+    return format_report(decisions, review)
 
 
 def main() -> int:
@@ -139,7 +193,7 @@ def main() -> int:
     except (OSError, ValueError) as error:
         print(f"PLAN_ABORTED {error}", file=sys.stderr)
         return 1
-    print("DRY_RUN days=14 minimum_pairs=7")
+    print(f"DRY_RUN days={AGE.days} minimum_pairs={MIN_PAIRS}")
     print(*results, sep="\n")
     return 0
 
