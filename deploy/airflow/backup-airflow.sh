@@ -12,15 +12,26 @@ for file in \
     .env \
     compose.yml \
     "$fdp_root/config/ssh/etl_runner" \
-    "$fdp_root/config/ssh/known_hosts"
+    "$fdp_root/config/ssh/known_hosts" \
+    "$fdp_root/config/ssh/storage_monitor" \
+    "$fdp_root/config/ssh/storage_monitor.pub" \
+    "$fdp_root/config/ssh/storage_known_hosts" \
+    dags/storage_backup_monitor_dag.py \
+    dags/fdp_alerts.py
 do
-    if [[ ! -f "$file" || ! -r "$file" ]]; then
-        printf 'Required file is missing or unreadable: %s\n' "$file" >&2
+    if [[ -L "$file" || ! -f "$file" || ! -r "$file" || ! -s "$file" ]]; then
+        printf 'Missing, empty, unreadable or linked file: %s\n' "$file" >&2
         exit 1
     fi
 done
 
-test -d dags
+# tar preserves directory symlinks instead of archiving their contents.
+for directory in dags "$fdp_root/config/ssh"; do
+    if [[ -L "$directory" || ! -d "$directory" ]]; then
+        printf 'Expected a real directory: %s\n' "$directory" >&2
+        exit 1
+    fi
+done
 
 backup_root="$HOME/fdp/backups/airflow"
 install -d -m 0700 "$backup_root"

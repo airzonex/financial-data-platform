@@ -21,6 +21,13 @@ do
     fi
 done
 
+# Archive only the access rules. Never include the whole SSH directory.
+keys="$HOME/.ssh/authorized_keys"
+if [[ -L "$HOME/.ssh" || -L "$keys" || ! -f "$keys" || ! -r "$keys" || ! -s "$keys" ]]; then
+    printf 'Missing, empty, unreadable or linked SSH access file: %s\n' "$keys" >&2
+    exit 1
+fi
+
 backup_root="$fdp_root/backups/config"
 install -d -m 0700 "$backup_root"
 
@@ -33,7 +40,8 @@ printf 'Creating storage configuration backup in %s\n' "$backup_dir"
 tar -czf "$backup_dir/config.tar.gz.partial" \
     -C "$HOME" \
     fdp/deploy/storage \
-    fdp/postgres
+    fdp/postgres \
+    .ssh/authorized_keys
 
 tar -tzf "$backup_dir/config.tar.gz.partial" \
     > "$backup_dir/contents.txt"
