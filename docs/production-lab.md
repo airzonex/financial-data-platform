@@ -438,6 +438,10 @@ em to the active inventory.
 
 - [Storage backup failure alerts](storage-backup-alerts.md) — Telegram notifications after automatic retries are exhausted.
 
+#### Backup freshness monitoring
+
+- [Backup freshness monitoring](backup-freshness.md) — Hourly backup validation through restricted SSH access with Airflow retries and Telegram failure notifications.
+
 ## Operational limitations
 
 - Deployment currently uses manual image transfer and DAG copying.
