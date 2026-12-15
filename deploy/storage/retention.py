@@ -3,6 +3,7 @@
 import argparse
 import fcntl
 import hashlib
+import os
 import re
 import sys
 from collections.abc import Iterator, Sequence
@@ -14,6 +15,8 @@ from pathlib import Path
 
 AGE = timedelta(days=14)
 MIN_PAIRS = 7
+QUARANTINE_GRACE = timedelta(days=7)
+STAMP = "quarantined_at.txt"
 SUFFIX = r"([0-9]{8}T[0-9]{6}Z)-[A-Za-z0-9]{6}"
 
 
@@ -195,17 +198,62 @@ def format_report(
     return results
 
 
+def grace_status(held: Path, pair: BackupPair, now: datetime) -> str:
+    """Only a complete, canonical UTC timestamp can establish elapsed time."""
+    marker = held / STAMP
+    if marker.is_symlink():
+        return "REVIEW reason=invalid_timestamp"
+    if not marker.exists():
+        return "REVIEW reason=missing_timestamp"
+    if not marker.is_file():
+        return "REVIEW reason=invalid_timestamp"
+    try:
+        raw = marker.read_bytes()
+        started = datetime.fromisoformat(raw.decode("ascii").strip())
+        if started.tzinfo is None or started.utcoffset() != timedelta(0):
+            return "REVIEW reason=invalid_timestamp"
+        if raw != (started.isoformat() + "\n").encode("ascii"):
+            return "REVIEW reason=invalid_timestamp"
+        if started <= pair.created_at + AGE or started > now:
+            return "REVIEW reason=invalid_timestamp"
+        deadline = started + QUARANTINE_GRACE
+    except (ValueError, OverflowError):
+        return "REVIEW reason=invalid_timestamp"
+    state = "ELAPSED" if now >= deadline else "ACTIVE"
+    return f"{state} started={started.isoformat()} ends={deadline.isoformat()}"
+
+
 def plan(root: Path, now: datetime) -> list[str]:
     with backup_lock(root, exclusive=False):
         valid, review, quarantined = discover_pairs(root, now)
+        held_report = []
+        for pair in quarantined:
+            held = root / "quarantine" / pair.name
+            held_report.append(f"QUARANTINED {pair.name}")
+            held_report.append(f"GRACE {pair.name} {grace_status(held, pair, now)}")
     decisions = calculate_retention(valid, now)
     report = format_report(decisions, review)
-    return [f"QUARANTINED {pair.name}" for pair in quarantined] + report
+    return held_report + report
 
 
-def move_pair(root: Path, name: str, now: datetime, *, restore: bool) -> str:
+def record_quarantine(held: Path, started: datetime) -> None:
+    # A short write or interruption leaves an absent or invalid marker for review.
+    with (held / STAMP).open("xb") as stream:
+        stream.write((started.astimezone(UTC).isoformat() + "\n").encode("ascii"))
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def move_pair(
+    root: Path, name: str, now: datetime | None = None, *, restore: bool
+) -> str:
     """Move only the pair directory. Both payloads stay in their original paths."""
     timestamp(name, "pair-")
+    fixed_time = now
+    if now is None:
+        now = datetime.now(UTC)
+    if now.utcoffset() is None:
+        raise ValueError("Expected timezone-aware time")
     with backup_lock(root, exclusive=True):
         valid, review, quarantined = discover_pairs(root, now)
         if review:
@@ -229,8 +277,22 @@ def move_pair(root: Path, name: str, now: datetime, *, restore: bool) -> str:
         # A single rename is atomic on the same filesystem. Never fall back to copying.
         if destination.is_symlink() or destination.exists():
             raise ValueError(f"Destination already exists: {destination}")
+        marker = active / STAMP
+        if not restore and (marker.is_symlink() or marker.exists()):
+            raise ValueError(f"Review stale quarantine metadata in {active}")
         source.rename(destination)
-        return f"RESTORED {name}" if restore else f"QUARANTINED {name}"
+        if restore:
+            # Only the reserved metadata file is removed. Never follow a symlink.
+            if marker.is_file() and not marker.is_symlink():
+                marker.unlink()
+            return f"RESTORED {name}"
+
+        # Sample the live clock after the rename, not before checksum validation.
+        try:
+            record_quarantine(held, fixed_time or datetime.now(UTC))
+        except OSError as error:
+            raise ValueError(f"Pair moved to {held}, verify timestamp: {error}") from error
+        return f"QUARANTINED {name}"
 
 
 def main() -> int:
@@ -245,7 +307,7 @@ def main() -> int:
         if args.quarantine is not None or args.restore_pair is not None:
             restore = args.restore_pair is not None
             name = args.restore_pair if restore else args.quarantine
-            print(move_pair(args.root, name, now, restore=restore))
+            print(move_pair(args.root, name, restore=restore))
             return 0
         results = plan(args.root, now)
     except BlockingIOError:

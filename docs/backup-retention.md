@@ -79,6 +79,33 @@ PostgreSQL and MinIO paths relative to the backup root, in that order.
 Keep both member directories while the pair is quarantined. Standalone
 backups, configuration archives and Airflow backups are outside this policy.
 
+## Check the seven-day grace period
+
+Each new quarantine records a UTC timestamp in
+`quarantine/<pair>/quarantined_at.txt` after the directory move. Run the
+read-only report again to see the GRACE line below each QUARANTINED line.
+
+| State | Meaning |
+|---|---|
+| `ACTIVE` | Fewer than 168 hours have passed since quarantine. |
+| `ELAPSED` | At least 168 hours have passed. The pair is still restorable. |
+| `REVIEW` | The timestamp is missing or invalid. No deadline is inferred. |
+
+The summary's review count covers incomplete active pairs only. Inspect
+GRACE lines separately. The grace period is informational. Expiry never
+deletes a pair or either backup.
+
+Older quarantines and interruptions between the move and timestamp write
+can leave a pair without a timestamp. Check its location and report first.
+After investigation, restore it and quarantine it again if still eligible
+to start a fresh grace period. Never backdate a missing timestamp.
+
+Restoring a pair removes its regular timestamp file after the move.
+If interrupted during cleanup, the active directory can retain stale
+metadata. The next quarantine refuses to reuse it. Check the directory
+location and inspect the reserved file before clearing a stale marker.
+Investigate any symbolic link or unexpected file type separately.
+
 ## Return a pair to the active inventory
 
 Choose a name from a `QUARANTINED` line in the report.
@@ -136,5 +163,5 @@ The planner protected seven recent pairs and identified one 30-day-old pair.
   active pairs, all retained.
 
 The drill tested filesystem and inventory behavior using synthetic payloads.
-Permanent deletion, grace-period tracking and scheduled retention remain
+Permanent deletion and scheduled retention remain
 outside the current implementation.

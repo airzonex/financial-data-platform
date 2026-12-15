@@ -192,3 +192,72 @@ class RetentionTests(unittest.TestCase):
         (self.pair(8) / "members.txt").write_bytes(manifest)
         with self.assertRaisesRegex(ValueError, "Shared backup member"):
             plan(self.root, NOW)
+
+    def held_pair(self) -> Path:
+        pair = self.expired_pair()
+        move_pair(self.root, pair.name, NOW, restore=False)
+        return self.root / "quarantine" / pair.name
+
+    def test_grace_boundary(self) -> None:
+        held = self.held_pair()
+        deadline = NOW + timedelta(days=7)
+        before = plan(self.root, deadline - timedelta(microseconds=1))
+        self.assertIn(f"GRACE {held.name} ACTIVE", before[1])
+        self.assertIn(f"ends={deadline.isoformat()}", before[1])
+        self.assertIn(f"GRACE {held.name} ELAPSED", plan(self.root, deadline)[1])
+        self.assertTrue(held.exists())
+
+    def test_legacy_pair_has_no_inferred_deadline(self) -> None:
+        held = self.held_pair()
+        stamp = held / "quarantined_at.txt"
+        stamp.unlink()
+        report = plan(self.root, NOW + timedelta(days=90))
+        self.assertIn("REVIEW reason=missing_timestamp", report[1])
+        self.assertFalse(stamp.exists())
+        move_pair(self.root, held.name, NOW, restore=True)
+        self.assertTrue((self.pairs / held.name).is_dir())
+
+    def test_invalid_quarantine_time_requires_review(self) -> None:
+        held = self.held_pair()
+        for value in (
+            b"", b"bad", b"\xff", b"2026-12-10T12:00:00+00:00",
+            b"2026-12-10T12:00:00\n", b"2026-12-10T12:00:00+03:00\n",
+            b"2026-12-15T12:00:00+00:00\n", b"2026-11-14T12:00:00+00:00\n",
+        ):
+            with self.subTest(value=value):
+                (held / "quarantined_at.txt").write_bytes(value)
+                self.assertIn("REVIEW reason=invalid_timestamp", plan(self.root, NOW)[1])
+
+    def test_requarantine_restarts_grace(self) -> None:
+        held = self.held_pair()
+        later = NOW + timedelta(days=10)
+        move_pair(self.root, held.name, later, restore=True)
+        self.assertFalse((self.pairs / held.name / "quarantined_at.txt").exists())
+        move_pair(self.root, held.name, later, restore=False)
+        self.assertIn(f"ACTIVE started={later.isoformat()}", plan(self.root, later)[1])
+
+    def test_interrupted_timestamp_write(self) -> None:
+        pair = self.expired_pair()
+        with (
+            patch("deploy.storage.retention.record_quarantine", side_effect=KeyboardInterrupt),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            move_pair(self.root, pair.name, NOW, restore=False)
+        self.assertIn("REVIEW reason=missing_timestamp", plan(self.root, NOW)[1])
+        move_pair(self.root, pair.name, NOW, restore=True)
+        self.assertTrue(pair.is_dir())
+
+    def test_timestamp_symlink_is_not_trusted(self) -> None:
+        held = self.held_pair()
+        stamp = held / "quarantined_at.txt"
+        target = self.root / "other"
+        stamp.rename(target)
+        stamp.symlink_to(target)
+        self.assertIn("REVIEW reason=invalid_timestamp", plan(self.root, NOW)[1])
+
+    def test_stale_active_marker_blocks_move(self) -> None:
+        pair = self.expired_pair()
+        (pair / "quarantined_at.txt").touch()
+        with self.assertRaisesRegex(ValueError, "stale quarantine metadata"):
+            move_pair(self.root, pair.name, NOW, restore=False)
+        self.assertTrue(pair.exists())
