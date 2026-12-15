@@ -1,0 +1,10 @@
+[Unit]
+Description=Schedule daily financial storage backup
+
+[Timer]
+OnCalendar=*-*-* 03:00:00 Europe/Samara
+Persistent=true
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target
