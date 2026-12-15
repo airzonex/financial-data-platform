@@ -170,6 +170,47 @@ directory rename with no copy fallback. After a process interruption, expect
 the pair in exactly one location. If both or neither exist, stop and investigate.
 The drill did not test power-loss durability.
 
+## Permanently purge one quarantined pair
+
+**Irreversible.** Only proceed after confirming the exact root, pair, both
+member paths, and an independent recovery copy. The script does not check
+off-host backups. Run on a trusted local Linux filesystem with no nested
+mounts or concurrent writers outside the backup lock. Keep all components
+on one filesystem. Never edit a grace timestamp to make a real pair eligible.
+
+1. Run the default report and find the exact `WOULD_PURGE` entry.
+2. Review the selected pair's `members.txt` and check for other consumers
+   of either backup outside the paired inventory.
+3. For an approved purge, use `python3 "$RETENTION" --root "${ROOT:?}" --purge "${PAIR:?}"`.
+   Both arguments are required. No timer runs this command.
+4. Expect `PURGED` and the selected name. Verify the retained metadata,
+   `completed_at.txt` and `purge.json` in `purged/<pair>/`. Run the report again.
+
+The command repeats the eligibility and integrity checks under the exclusive
+lock. It records a single pending operation in `purge-pending.json` before
+removing any member files. PostgreSQL permits the dump, checksum manifest
+and optional contents.txt. MinIO permits the manifest and raw tree.
+Unexpected entries can prevent execution even after a positive preview.
+
+### Interrupted purge
+
+Deletion spans multiple operations. A failure can leave one or both members
+partially removed. Once the journal exists, treat the pair as unavailable.
+The planner and moves stop while a purge is pending. Scheduled backups can
+still run after the process releases its lock.
+
+Inspect the journal, remaining members and quarantine or audit directory.
+Do not remove the journal or restore the pair by hand. If the operation is
+correct, resolve any underlying failure and run
+`python3 "$RETENTION" --root "${ROOT:?}" --resume-purge "${PAIR:?}"`
+with the same root and name. This continues deletion. It cannot undo it.
+
+Resume rechecks newer backups and validates the remaining files against
+the recorded names, identities and hashes. Missing files are expected.
+If the inventory has changed, investigate before proceeding. When no journal
+remains, check for the completed receipt before attempting any new operation.
+Process interruption tests do not establish power-loss safety.
+
 ## Drill record
 
 On 2026-12-15, an isolated drill on `fdp-storage` used eight synthetic pairs.
@@ -184,5 +225,5 @@ The planner protected seven recent pairs and identified one 30-day-old pair.
   active pairs, all retained.
 
 The drill tested filesystem and inventory behavior using synthetic payloads.
-Permanent deletion and scheduled retention remain
-outside the current implementation.
+That VM drill covered reversible operations only. The purge preview drill
+also passed on synthetic backups. Scheduled deletion remains disabled.

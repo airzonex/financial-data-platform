@@ -1,12 +1,13 @@
 import fcntl
 import hashlib
+import json
 import unittest
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from deploy.storage.retention import move_pair, plan
+from deploy.storage.retention import move_pair, plan, purge_pair, remove_entries
 
 NOW = datetime(2026, 12, 14, 12, tzinfo=UTC)
 
@@ -325,3 +326,129 @@ class RetentionTests(unittest.TestCase):
     def test_purge_summary_omitted_without_quarantine(self) -> None:
         self.expired_pair()
         self.assertFalse(any("PURGE" in line for line in plan(self.root, NOW)))
+
+    def purge_fixture(self) -> tuple[Path, Path, Path]:
+        held = self.held_pair()
+        clock = patch("deploy.storage.retention.datetime", wraps=datetime)
+        clock.start().now.return_value = NOW + timedelta(days=8)
+        self.addCleanup(clock.stop)
+        pg, mo = (held / "members.txt").read_text(encoding="utf-8").splitlines()
+        return held, self.root / pg, self.root / mo
+
+    def test_purge_receipt_and_repeated_request(self) -> None:
+        held, pg, mo = self.purge_fixture()
+        (pg / "contents.txt").write_bytes(b"archive listing")
+        standalone = self.root / "postgres" / "standalone"
+        standalone.write_bytes(b"untouched")
+        self.assertEqual(purge_pair(self.root, held.name), f"PURGED {held.name}")
+        self.assertFalse(any(path.exists() for path in (held, pg, mo)))
+        audit = self.root / "purged" / held.name
+        data = json.loads((audit / "purge.json").read_bytes())
+        self.assertEqual(data["pair"], held.name)
+        self.assertEqual(data["members"], [str(p.relative_to(self.root)) for p in (pg, mo)])
+        self.assertTrue((audit / "completed_at.txt").is_file())
+        self.assertFalse((self.root / "purge-pending.json").exists())
+        self.assertIn("valid=7 keep=7", plan(self.root, NOW)[-1])
+        with self.assertRaises(ValueError):
+            purge_pair(self.root, held.name)
+        self.assertEqual(standalone.read_bytes(), b"untouched")
+
+    def test_purge_checks_grace_and_lock(self) -> None:
+        held, pg, mo = self.purge_fixture()
+        with (self.pairs / ".lock").open("rb") as stream:
+            fcntl.flock(stream, fcntl.LOCK_SH)
+            with self.assertRaises(BlockingIOError):
+                purge_pair(self.root, held.name)
+        (held / "quarantined_at.txt").write_text(
+            (NOW + timedelta(days=6)).isoformat() + "\n", encoding="ascii"
+        )
+        with self.assertRaisesRegex(ValueError, "grace_active"):
+            purge_pair(self.root, held.name)
+        self.assertTrue(pg.exists() and mo.exists())
+
+    def test_purge_refuses_extra_entries(self) -> None:
+        held, pg, mo = self.purge_fixture()
+        (pg / "extra").write_bytes(b"keep")
+        with self.assertRaisesRegex(ValueError, "Unexpected purge entry"):
+            purge_pair(self.root, held.name)
+        (pg / "extra").unlink()
+        (pg / "contents.txt").symlink_to(mo / "SHA256SUMS")
+        with self.assertRaisesRegex(ValueError, "Unsafe purge entry"):
+            purge_pair(self.root, held.name)
+        self.assertFalse((self.root / "purge-pending.json").exists())
+
+    def interrupt_purge(self, name: str) -> None:
+        with (
+            patch("deploy.storage.retention.remove_entries", side_effect=InterruptedError),
+            self.assertRaises(InterruptedError),
+        ):
+            purge_pair(self.root, name)
+        self.assertTrue((self.root / "purge-pending.json").is_file())
+
+    def test_pending_blocks_other_actions(self) -> None:
+        held, pg, mo = self.purge_fixture()
+        self.interrupt_purge(held.name)
+        with self.assertRaisesRegex(ValueError, "Pending purge"):
+            plan(self.root, NOW)
+        with self.assertRaisesRegex(ValueError, "Pending purge"):
+            move_pair(self.root, held.name, NOW, restore=True)
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            purge_pair(self.root, max(self.pairs.glob("pair-*")).name, resume=True)
+        self.assertTrue(pg.exists() and mo.exists())
+
+    def test_resume_rechecks_minimum(self) -> None:
+        held, pg, mo = self.purge_fixture()
+        self.interrupt_purge(held.name)
+        max(self.pairs.glob("pair-*")).rename(self.root / "aside")
+        with self.assertRaisesRegex(ValueError, "insufficient_newer_pairs"):
+            purge_pair(self.root, held.name, resume=True)
+        self.assertTrue(pg.exists() and mo.exists())
+
+    def test_resume_rejects_modified_file(self) -> None:
+        held, pg, mo = self.purge_fixture()
+        self.interrupt_purge(held.name)
+        (mo / "raw/a/b").write_bytes(b"replacement")
+        with self.assertRaisesRegex(ValueError, "Backup changed"):
+            purge_pair(self.root, held.name, resume=True)
+        self.assertTrue(pg.exists() and mo.exists())
+
+    def test_resume_after_partial_deletion(self) -> None:
+        held, pg, mo = self.purge_fixture()
+
+        def interrupt(member: Path, entries: dict[str, str]) -> None:
+            if member == mo:
+                (mo / "raw/a/b").unlink()
+                raise InterruptedError
+            remove_entries(member, entries)
+
+        with (
+            patch("deploy.storage.retention.remove_entries", side_effect=interrupt),
+            self.assertRaises(InterruptedError),
+        ):
+            purge_pair(self.root, held.name)
+        self.assertFalse(pg.exists())
+        self.assertTrue(mo.exists())
+        purge_pair(self.root, held.name, resume=True)
+        self.assertFalse(mo.exists())
+        self.assertIn("valid=7 keep=7", plan(self.root, NOW)[-1])
+
+    def test_resume_after_metadata_rename(self) -> None:
+        held, _, _ = self.purge_fixture()
+        with (
+            patch("deploy.storage.retention.publish", side_effect=InterruptedError)
+            as publish,
+            self.assertRaises(InterruptedError),
+        ):
+            # First interrupt before journal publication.
+            purge_pair(self.root, held.name)
+        self.assertEqual(publish.call_count, 1)
+        self.assertFalse((self.root / "purge-pending.json").exists())
+        self.interrupt_purge(held.name)
+        with (
+            patch("deploy.storage.retention.publish", side_effect=InterruptedError),
+            self.assertRaises(InterruptedError),
+        ):
+            purge_pair(self.root, held.name, resume=True)
+        self.assertFalse(held.exists())
+        purge_pair(self.root, held.name, resume=True)
+        self.assertTrue((self.root / "purged" / held.name / "purge.json").is_file())
