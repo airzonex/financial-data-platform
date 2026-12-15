@@ -1,12 +1,13 @@
 import fcntl
 import hashlib
+import json
 import unittest
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from deploy.storage.retention import move_pair, plan
+from deploy.storage.retention import move_pair, plan, purge_pair, remove_entries
 
 NOW = datetime(2026, 12, 14, 12, tzinfo=UTC)
 
@@ -192,3 +193,262 @@ class RetentionTests(unittest.TestCase):
         (self.pair(8) / "members.txt").write_bytes(manifest)
         with self.assertRaisesRegex(ValueError, "Shared backup member"):
             plan(self.root, NOW)
+
+    def held_pair(self) -> Path:
+        pair = self.expired_pair()
+        move_pair(self.root, pair.name, NOW, restore=False)
+        return self.root / "quarantine" / pair.name
+
+    def test_grace_boundary(self) -> None:
+        held = self.held_pair()
+        deadline = NOW + timedelta(days=7)
+        before = plan(self.root, deadline - timedelta(microseconds=1))
+        self.assertIn(f"GRACE {held.name} ACTIVE", before[1])
+        self.assertIn(f"ends={deadline.isoformat()}", before[1])
+        self.assertIn(f"GRACE {held.name} ELAPSED", plan(self.root, deadline)[1])
+        self.assertTrue(held.exists())
+
+    def test_legacy_pair_has_no_inferred_deadline(self) -> None:
+        held = self.held_pair()
+        stamp = held / "quarantined_at.txt"
+        stamp.unlink()
+        report = plan(self.root, NOW + timedelta(days=90))
+        self.assertIn("REVIEW reason=missing_timestamp", report[1])
+        self.assertFalse(stamp.exists())
+        move_pair(self.root, held.name, NOW, restore=True)
+        self.assertTrue((self.pairs / held.name).is_dir())
+
+    def test_invalid_quarantine_time_requires_review(self) -> None:
+        held = self.held_pair()
+        for value in (
+            b"", b"bad", b"\xff", b"2026-12-10T12:00:00+00:00",
+            b"2026-12-10T12:00:00\n", b"2026-12-10T12:00:00+03:00\n",
+            b"2026-12-15T12:00:00+00:00\n", b"2026-11-14T12:00:00+00:00\n",
+        ):
+            with self.subTest(value=value):
+                (held / "quarantined_at.txt").write_bytes(value)
+                self.assertIn("REVIEW reason=invalid_timestamp", plan(self.root, NOW)[1])
+
+    def test_requarantine_restarts_grace(self) -> None:
+        held = self.held_pair()
+        later = NOW + timedelta(days=10)
+        move_pair(self.root, held.name, later, restore=True)
+        self.assertFalse((self.pairs / held.name / "quarantined_at.txt").exists())
+        move_pair(self.root, held.name, later, restore=False)
+        self.assertIn(f"ACTIVE started={later.isoformat()}", plan(self.root, later)[1])
+
+    def test_interrupted_timestamp_write(self) -> None:
+        pair = self.expired_pair()
+        with (
+            patch("deploy.storage.retention.record_quarantine", side_effect=KeyboardInterrupt),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            move_pair(self.root, pair.name, NOW, restore=False)
+        self.assertIn("REVIEW reason=missing_timestamp", plan(self.root, NOW)[1])
+        move_pair(self.root, pair.name, NOW, restore=True)
+        self.assertTrue(pair.is_dir())
+
+    def test_timestamp_symlink_is_not_trusted(self) -> None:
+        held = self.held_pair()
+        stamp = held / "quarantined_at.txt"
+        target = self.root / "other"
+        stamp.rename(target)
+        stamp.symlink_to(target)
+        self.assertIn("REVIEW reason=invalid_timestamp", plan(self.root, NOW)[1])
+
+    def test_stale_active_marker_blocks_move(self) -> None:
+        pair = self.expired_pair()
+        (pair / "quarantined_at.txt").touch()
+        with self.assertRaisesRegex(ValueError, "stale quarantine metadata"):
+            move_pair(self.root, pair.name, NOW, restore=False)
+        self.assertTrue(pair.exists())
+
+    def test_purge_preview_boundary_and_no_changes(self) -> None:
+        held = self.held_pair()
+        deadline = NOW + timedelta(days=7)
+
+        def snapshot() -> dict[Path, bytes | None]:
+            return {
+                p: p.read_bytes() if p.is_file() else None
+                for p in self.root.rglob("*")
+            }
+
+        before = snapshot()
+        early = plan(self.root, deadline - timedelta(microseconds=1))
+        self.assertIn(
+            f"PURGE_BLOCKED {held.name} reason=grace_active newer_active=7", early
+        )
+        report = plan(self.root, deadline)
+        self.assertIn(f"WOULD_PURGE {held.name} newer_active=7", report)
+        self.assertIn("PURGE_SUMMARY quarantined=1 would_purge=1 blocked=0", report)
+        self.assertEqual(snapshot(), before)
+
+    def test_purge_excludes_ties_and_other_quarantines(self) -> None:
+        held = self.held_pair()
+        other = self.pair(20)
+        move_pair(self.root, other.name, NOW, restore=False)
+        max(self.pairs.glob("pair-*")).rename(self.root / "aside")
+        self.pair(30, serial=1)
+        report = plan(self.root, NOW + timedelta(days=8))
+        self.assertIn(
+            f"PURGE_BLOCKED {held.name} reason=insufficient_newer_pairs newer_active=6",
+            report,
+        )
+        self.assertIn("PURGE_SUMMARY quarantined=2 would_purge=0 blocked=2", report)
+
+    def test_purge_blocked_by_incomplete_inventory(self) -> None:
+        held = self.held_pair()
+        (self.pair(10) / "INCOMPLETE").touch()
+        report = plan(self.root, NOW + timedelta(days=8))
+        self.assertIn(
+            f"PURGE_BLOCKED {held.name} reason=incomplete_inventory newer_active=7",
+            report,
+        )
+
+    def test_purge_requires_valid_marker(self) -> None:
+        held = self.held_pair()
+        marker = held / "quarantined_at.txt"
+        marker.unlink()
+        for reason in ("missing_timestamp", "invalid_timestamp"):
+            report = plan(self.root, NOW + timedelta(days=90))
+            self.assertIn(
+                f"PURGE_BLOCKED {held.name} reason={reason} newer_active=7", report
+            )
+            marker.write_bytes(b"bad")
+
+    def test_purge_aborts_on_damaged_active_backup(self) -> None:
+        self.held_pair()
+        latest = max((self.root / "postgres").glob("financial-*"))
+        (latest / "financial.dump").write_bytes(b"corrupt")
+        with self.assertRaises(ValueError):
+            plan(self.root, NOW + timedelta(days=8))
+
+    def test_purge_summary_omitted_without_quarantine(self) -> None:
+        self.expired_pair()
+        self.assertFalse(any("PURGE" in line for line in plan(self.root, NOW)))
+
+    def purge_fixture(self) -> tuple[Path, Path, Path]:
+        held = self.held_pair()
+        clock = patch("deploy.storage.retention.datetime", wraps=datetime)
+        clock.start().now.return_value = NOW + timedelta(days=8)
+        self.addCleanup(clock.stop)
+        pg, mo = (held / "members.txt").read_text(encoding="utf-8").splitlines()
+        return held, self.root / pg, self.root / mo
+
+    def test_purge_receipt_and_repeated_request(self) -> None:
+        held, pg, mo = self.purge_fixture()
+        (pg / "contents.txt").write_bytes(b"archive listing")
+        standalone = self.root / "postgres" / "standalone"
+        standalone.write_bytes(b"untouched")
+        self.assertEqual(purge_pair(self.root, held.name), f"PURGED {held.name}")
+        self.assertFalse(any(path.exists() for path in (held, pg, mo)))
+        audit = self.root / "purged" / held.name
+        data = json.loads((audit / "purge.json").read_bytes())
+        self.assertEqual(data["pair"], held.name)
+        self.assertEqual(data["members"], [str(p.relative_to(self.root)) for p in (pg, mo)])
+        self.assertTrue((audit / "completed_at.txt").is_file())
+        self.assertFalse((self.root / "purge-pending.json").exists())
+        self.assertIn("valid=7 keep=7", plan(self.root, NOW)[-1])
+        with self.assertRaises(ValueError):
+            purge_pair(self.root, held.name)
+        self.assertEqual(standalone.read_bytes(), b"untouched")
+
+    def test_purge_checks_grace_and_lock(self) -> None:
+        held, pg, mo = self.purge_fixture()
+        with (self.pairs / ".lock").open("rb") as stream:
+            fcntl.flock(stream, fcntl.LOCK_SH)
+            with self.assertRaises(BlockingIOError):
+                purge_pair(self.root, held.name)
+        (held / "quarantined_at.txt").write_text(
+            (NOW + timedelta(days=6)).isoformat() + "\n", encoding="ascii"
+        )
+        with self.assertRaisesRegex(ValueError, "grace_active"):
+            purge_pair(self.root, held.name)
+        self.assertTrue(pg.exists() and mo.exists())
+
+    def test_purge_refuses_extra_entries(self) -> None:
+        held, pg, mo = self.purge_fixture()
+        (pg / "extra").write_bytes(b"keep")
+        with self.assertRaisesRegex(ValueError, "Unexpected purge entry"):
+            purge_pair(self.root, held.name)
+        (pg / "extra").unlink()
+        (pg / "contents.txt").symlink_to(mo / "SHA256SUMS")
+        with self.assertRaisesRegex(ValueError, "Unsafe purge entry"):
+            purge_pair(self.root, held.name)
+        self.assertFalse((self.root / "purge-pending.json").exists())
+
+    def interrupt_purge(self, name: str) -> None:
+        with (
+            patch("deploy.storage.retention.remove_entries", side_effect=InterruptedError),
+            self.assertRaises(InterruptedError),
+        ):
+            purge_pair(self.root, name)
+        self.assertTrue((self.root / "purge-pending.json").is_file())
+
+    def test_pending_blocks_other_actions(self) -> None:
+        held, pg, mo = self.purge_fixture()
+        self.interrupt_purge(held.name)
+        with self.assertRaisesRegex(ValueError, "Pending purge"):
+            plan(self.root, NOW)
+        with self.assertRaisesRegex(ValueError, "Pending purge"):
+            move_pair(self.root, held.name, NOW, restore=True)
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            purge_pair(self.root, max(self.pairs.glob("pair-*")).name, resume=True)
+        self.assertTrue(pg.exists() and mo.exists())
+
+    def test_resume_rechecks_minimum(self) -> None:
+        held, pg, mo = self.purge_fixture()
+        self.interrupt_purge(held.name)
+        max(self.pairs.glob("pair-*")).rename(self.root / "aside")
+        with self.assertRaisesRegex(ValueError, "insufficient_newer_pairs"):
+            purge_pair(self.root, held.name, resume=True)
+        self.assertTrue(pg.exists() and mo.exists())
+
+    def test_resume_rejects_modified_file(self) -> None:
+        held, pg, mo = self.purge_fixture()
+        self.interrupt_purge(held.name)
+        (mo / "raw/a/b").write_bytes(b"replacement")
+        with self.assertRaisesRegex(ValueError, "Backup changed"):
+            purge_pair(self.root, held.name, resume=True)
+        self.assertTrue(pg.exists() and mo.exists())
+
+    def test_resume_after_partial_deletion(self) -> None:
+        held, pg, mo = self.purge_fixture()
+
+        def interrupt(member: Path, entries: dict[str, str]) -> None:
+            if member == mo:
+                (mo / "raw/a/b").unlink()
+                raise InterruptedError
+            remove_entries(member, entries)
+
+        with (
+            patch("deploy.storage.retention.remove_entries", side_effect=interrupt),
+            self.assertRaises(InterruptedError),
+        ):
+            purge_pair(self.root, held.name)
+        self.assertFalse(pg.exists())
+        self.assertTrue(mo.exists())
+        purge_pair(self.root, held.name, resume=True)
+        self.assertFalse(mo.exists())
+        self.assertIn("valid=7 keep=7", plan(self.root, NOW)[-1])
+
+    def test_resume_after_metadata_rename(self) -> None:
+        held, _, _ = self.purge_fixture()
+        with (
+            patch("deploy.storage.retention.publish", side_effect=InterruptedError)
+            as publish,
+            self.assertRaises(InterruptedError),
+        ):
+            # First interrupt before journal publication.
+            purge_pair(self.root, held.name)
+        self.assertEqual(publish.call_count, 1)
+        self.assertFalse((self.root / "purge-pending.json").exists())
+        self.interrupt_purge(held.name)
+        with (
+            patch("deploy.storage.retention.publish", side_effect=InterruptedError),
+            self.assertRaises(InterruptedError),
+        ):
+            purge_pair(self.root, held.name, resume=True)
+        self.assertFalse(held.exists())
+        purge_pair(self.root, held.name, resume=True)
+        self.assertTrue((self.root / "purged" / held.name / "purge.json").is_file())
