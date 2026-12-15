@@ -106,6 +106,27 @@ metadata. The next quarantine refuses to reuse it. Check the directory
 location and inspect the reserved file before clearing a stale marker.
 Investigate any symbolic link or unexpected file type separately.
 
+## Preview purge eligibility
+
+Run `python3 ~/fdp/deploy/storage/retention.py` on the storage VM.
+The preview runs under the shared backup lock. It never removes files.
+
+- `WOULD_EXPIRE` identifies an active pair eligible for reversible quarantine.
+- `WOULD_PURGE` identifies a quarantined pair whose valid grace period
+  has elapsed with at least seven strictly newer, valid active pairs still
+  available. Equal timestamps and other quarantined pairs do not count.
+- `PURGE_BLOCKED` gives the first blocking reason. A missing or invalid
+  timestamp blocks that pair. An incomplete active inventory blocks all
+  candidates. A checksum failure aborts the scan.
+- `PURGE_SUMMARY` appears only when quarantine contains pairs. The final
+  `SUMMARY` still describes the active inventory.
+
+For example, if one of seven newer pairs becomes unavailable after quarantine,
+the report can show both `GRACE ... ELAPSED` and
+`PURGE_BLOCKED ... reason=insufficient_newer_pairs newer_active=6`.
+The pair remains restorable. The preview does not verify off-host copies
+or authorize manual deletion.
+
 ## Return a pair to the active inventory
 
 Choose a name from a `QUARANTINED` line in the report.

@@ -261,3 +261,67 @@ class RetentionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "stale quarantine metadata"):
             move_pair(self.root, pair.name, NOW, restore=False)
         self.assertTrue(pair.exists())
+
+    def test_purge_preview_boundary_and_no_changes(self) -> None:
+        held = self.held_pair()
+        deadline = NOW + timedelta(days=7)
+
+        def snapshot() -> dict[Path, bytes | None]:
+            return {
+                p: p.read_bytes() if p.is_file() else None
+                for p in self.root.rglob("*")
+            }
+
+        before = snapshot()
+        early = plan(self.root, deadline - timedelta(microseconds=1))
+        self.assertIn(
+            f"PURGE_BLOCKED {held.name} reason=grace_active newer_active=7", early
+        )
+        report = plan(self.root, deadline)
+        self.assertIn(f"WOULD_PURGE {held.name} newer_active=7", report)
+        self.assertIn("PURGE_SUMMARY quarantined=1 would_purge=1 blocked=0", report)
+        self.assertEqual(snapshot(), before)
+
+    def test_purge_excludes_ties_and_other_quarantines(self) -> None:
+        held = self.held_pair()
+        other = self.pair(20)
+        move_pair(self.root, other.name, NOW, restore=False)
+        max(self.pairs.glob("pair-*")).rename(self.root / "aside")
+        self.pair(30, serial=1)
+        report = plan(self.root, NOW + timedelta(days=8))
+        self.assertIn(
+            f"PURGE_BLOCKED {held.name} reason=insufficient_newer_pairs newer_active=6",
+            report,
+        )
+        self.assertIn("PURGE_SUMMARY quarantined=2 would_purge=0 blocked=2", report)
+
+    def test_purge_blocked_by_incomplete_inventory(self) -> None:
+        held = self.held_pair()
+        (self.pair(10) / "INCOMPLETE").touch()
+        report = plan(self.root, NOW + timedelta(days=8))
+        self.assertIn(
+            f"PURGE_BLOCKED {held.name} reason=incomplete_inventory newer_active=7",
+            report,
+        )
+
+    def test_purge_requires_valid_marker(self) -> None:
+        held = self.held_pair()
+        marker = held / "quarantined_at.txt"
+        marker.unlink()
+        for reason in ("missing_timestamp", "invalid_timestamp"):
+            report = plan(self.root, NOW + timedelta(days=90))
+            self.assertIn(
+                f"PURGE_BLOCKED {held.name} reason={reason} newer_active=7", report
+            )
+            marker.write_bytes(b"bad")
+
+    def test_purge_aborts_on_damaged_active_backup(self) -> None:
+        self.held_pair()
+        latest = max((self.root / "postgres").glob("financial-*"))
+        (latest / "financial.dump").write_bytes(b"corrupt")
+        with self.assertRaises(ValueError):
+            plan(self.root, NOW + timedelta(days=8))
+
+    def test_purge_summary_omitted_without_quarantine(self) -> None:
+        self.expired_pair()
+        self.assertFalse(any("PURGE" in line for line in plan(self.root, NOW)))

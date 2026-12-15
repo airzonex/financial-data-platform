@@ -198,39 +198,94 @@ def format_report(
     return results
 
 
-def grace_status(held: Path, pair: BackupPair, now: datetime) -> str:
+class GraceIssue(Enum):
+    INVALID = "invalid_timestamp"
+    MISSING = "missing_timestamp"
+
+
+@dataclass(frozen=True)
+class GracePeriod:
+    started: datetime
+    deadline: datetime
+
+
+def read_grace(held: Path, pair: BackupPair, now: datetime) -> GracePeriod | GraceIssue:
     """Only a complete, canonical UTC timestamp can establish elapsed time."""
     marker = held / STAMP
     if marker.is_symlink():
-        return "REVIEW reason=invalid_timestamp"
+        return GraceIssue.INVALID
     if not marker.exists():
-        return "REVIEW reason=missing_timestamp"
+        return GraceIssue.MISSING
     if not marker.is_file():
-        return "REVIEW reason=invalid_timestamp"
+        return GraceIssue.INVALID
     try:
         raw = marker.read_bytes()
         started = datetime.fromisoformat(raw.decode("ascii").strip())
         if started.tzinfo is None or started.utcoffset() != timedelta(0):
-            return "REVIEW reason=invalid_timestamp"
+            return GraceIssue.INVALID
         if raw != (started.isoformat() + "\n").encode("ascii"):
-            return "REVIEW reason=invalid_timestamp"
+            return GraceIssue.INVALID
         if started <= pair.created_at + AGE or started > now:
-            return "REVIEW reason=invalid_timestamp"
+            return GraceIssue.INVALID
         deadline = started + QUARANTINE_GRACE
     except (ValueError, OverflowError):
-        return "REVIEW reason=invalid_timestamp"
-    state = "ELAPSED" if now >= deadline else "ACTIVE"
-    return f"{state} started={started.isoformat()} ends={deadline.isoformat()}"
+        return GraceIssue.INVALID
+    return GracePeriod(started, deadline)
+
+
+def format_grace(grace: GracePeriod | GraceIssue, now: datetime) -> str:
+    if isinstance(grace, GraceIssue):
+        return f"REVIEW reason={grace.value}"
+    state = "ELAPSED" if now >= grace.deadline else "ACTIVE"
+    return (
+        f"{state} started={grace.started.isoformat()} "
+        f"ends={grace.deadline.isoformat()}"
+    )
+
+
+def purge_blocker(
+    grace: GracePeriod | GraceIssue,
+    now: datetime,
+    newer_active: int,
+    *,
+    incomplete: bool,
+) -> str | None:
+    """A valid grace marker already proves the pair exceeded AGE at quarantine."""
+    if isinstance(grace, GraceIssue):
+        return grace.value
+    if incomplete:
+        return "incomplete_inventory"
+    if now < grace.deadline:
+        return "grace_active"
+    if newer_active < MIN_PAIRS:
+        return "insufficient_newer_pairs"
+    return None
 
 
 def plan(root: Path, now: datetime) -> list[str]:
     with backup_lock(root, exclusive=False):
         valid, review, quarantined = discover_pairs(root, now)
         held_report = []
+        eligible = 0
         for pair in quarantined:
             held = root / "quarantine" / pair.name
+            grace = read_grace(held, pair, now)
+            newer = sum(active.created_at > pair.created_at for active in valid)
+            blocker = purge_blocker(grace, now, newer, incomplete=bool(review))
             held_report.append(f"QUARANTINED {pair.name}")
-            held_report.append(f"GRACE {pair.name} {grace_status(held, pair, now)}")
+            held_report.append(f"GRACE {pair.name} {format_grace(grace, now)}")
+            if blocker is None:
+                eligible += 1
+                held_report.append(f"WOULD_PURGE {pair.name} newer_active={newer}")
+            else:
+                held_report.append(
+                    f"PURGE_BLOCKED {pair.name} reason={blocker} newer_active={newer}"
+                )
+        if quarantined:
+            held_report.append(
+                f"PURGE_SUMMARY quarantined={len(quarantined)} "
+                f"would_purge={eligible} blocked={len(quarantined) - eligible}"
+            )
     decisions = calculate_retention(valid, now)
     report = format_report(decisions, review)
     return held_report + report
