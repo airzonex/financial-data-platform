@@ -1,0 +1,16 @@
+[Unit]
+Description=Send FDP storage Telegram alert (%i)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+DynamicUser=yes
+LoadCredential=telegram:/etc/fdp/telegram
+ExecStart=/usr/bin/python3 -I -B /usr/local/lib/fdp/backup_alert.py %i
+TimeoutStartSec=40s
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+UMask=0077
