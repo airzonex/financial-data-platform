@@ -427,6 +427,8 @@ Callback errors should be investigated in the DAG processor logs. These alerts d
 #### Backup automation
 
 - [Scheduled PostgreSQL and MinIO backups](scheduled-storage-backups.md) — coordinated backups, metadata consistency checks, systemd scheduling and automatic retries.
+- [Backup retention and reversible quarantine](backup-retention.md) — review retention decisions, quarantine expired pairs and restore th
+em to the active inventory.
 
 #### Disaster recovery
 
