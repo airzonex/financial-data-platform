@@ -1,0 +1,140 @@
+# Backup retention and reversible quarantine
+
+Use this runbook on `fdp-storage` to review coordinated PostgreSQL and MinIO
+backups, remove an expired pair from the active inventory, or return it to
+that inventory. **Quarantine preserves both backups and frees no disk space.**
+The daily timer creates backups. Retention runs manually.
+
+## Review the inventory
+
+Run as `airat` with Python 3.12 on Linux. The
+[retention script](../deploy/storage/retention.py) uses the standard library.
+The following commands assume the [paired backup job](scheduled-storage-backups.md)
+has already created the inventory and lock file.
+
+```bash
+RETENTION="$HOME/fdp/deploy/storage/retention.py"
+ROOT="$HOME/fdp/backups"
+python3 "$RETENTION" --root "$ROOT"
+```
+
+The default root is `~/fdp/backups`. For a drill, set `ROOT` to the isolated
+drill directory before running any commands. Keep the same root throughout.
+Running without an action prints a read-only report.
+
+| Report entry | Meaning |
+|---|---|
+| `KEEP … reason=within_retention` | The pair is at most 14 days old. |
+| `KEEP … reason=minimum_count` | Fewer than seven valid active pairs are strictly newer. |
+| `WOULD_EXPIRE` | The pair is older than 14 days and has at least seven strictly newer valid active pairs. It is eligible for manual quarantine. |
+| `REVIEW … reason=incomplete` | An active pair has an INCOMPLETE marker. Investigate before moving any pair. |
+| `QUARANTINED` | The pair is already outside the active inventory. Both members are still verified. |
+
+Age uses the UTC timestamp in the pair name. Exactly 14 days is still
+protected. Ties at the seventh newest timestamp are preserved. Multiple
+backups from one day count separately. The minimum protects older recovery
+points after a long VM shutdown.
+
+For example, the drill initially produced this summary.
+
+```text
+SUMMARY valid=8 keep=7 would_expire=1 review=0
+```
+
+Here, `valid` counts completed active pairs. Quarantined pairs appear on
+separate lines and are excluded from the summary. Incomplete active pairs
+count only toward `review`.
+
+## Quarantine one pair
+
+Choose a name from a current `WOULD_EXPIRE` line. Enter only the directory
+name, without a path. Confirm that no restore or transfer depends on it.
+The script rechecks eligibility under an exclusive lock.
+
+```bash
+read -r -p "Pair to quarantine: " PAIR
+python3 "$RETENTION" --root "${ROOT:?}" --quarantine "${PAIR:?}"
+```
+
+Expect `QUARANTINED` followed by the pair name. Verify the resulting state.
+
+```bash
+test ! -e "$ROOT/pairs/$PAIR" &&
+  test -d "$ROOT/quarantine/$PAIR" &&
+  cat "$ROOT/quarantine/$PAIR/members.txt"
+python3 "$RETENTION" --root "${ROOT:?}"
+```
+
+Only the pair metadata directory moves. Its manifest still lists the
+PostgreSQL and MinIO paths relative to the backup root, in that order.
+
+| Path under the root | Purpose |
+|---|---|
+| `pairs/.lock` | Shared coordination file for backup and retention |
+| `pairs/pair-…/` | Active manifest, metadata snapshots and logs |
+| `quarantine/pair-…/` | Quarantined manifest, metadata snapshots and logs |
+| `postgres/financial-…/` | PostgreSQL dump and checksums |
+| `minio/raw-…/` | Raw object tree and checksums |
+
+Keep both member directories while the pair is quarantined. Standalone
+backups, configuration archives and Airflow backups are outside this policy.
+
+## Return a pair to the active inventory
+
+Choose a name from a `QUARANTINED` line in the report.
+
+```bash
+read -r -p "Pair to restore: " PAIR
+python3 "$RETENTION" --root "${ROOT:?}" --restore-pair "${PAIR:?}"
+python3 "$RETENTION" --root "${ROOT:?}"
+```
+
+Expect `RESTORED` followed by the pair name. Its original creation time is
+unchanged, so it may immediately appear as `WOULD_EXPIRE` again. This action
+restores inventory membership only. For database and object recovery, see
+the [combined recovery drill](combined-recovery-drill.md).
+
+## Validation and failure handling
+
+The planner takes a shared lock while reading the inventory. Quarantine and
+restoration take an exclusive lock through validation and the directory
+rename. The [backup wrapper](../deploy/storage/backup-pair.sh) takes the same
+exclusive lock. Direct file operations can bypass this coordination.
+
+For completed active and quarantined pairs, the script compares the saved
+metadata snapshots, validates both manifest paths, checks for shared members
+and recomputes SHA-256 checksums. This reads all covered data on each run.
+A matching checksum alone cannot establish that a database dump will restore.
+
+| Symptom | Operator action |
+|---|---|
+| `BUSY` | Wait for the competing operation to finish and retry. Leave the lock file in place. |
+| `REVIEW` | Inspect the incomplete pair, its logs and the backup service journal. Any incomplete active pair blocks both moves. Preserve the marker for investigation. |
+| `PLAN_ABORTED` | Read the error, check the selected root, pair state, manifests and files. A corrupt quarantined member can also block the inventory. Investigate discrepancies before retrying. |
+| Interrupted move | Rerun the report and inspect both locations before retrying. A repeated request for an already moved pair is rejected. |
+
+A successful report or move exits with code 0. A busy lock or handled validation
+failure returns 1. Invalid CLI arguments return 2. A report containing
+`REVIEW` entries can still exit successfully.
+
+Keep `pairs/` and `quarantine/` on the same filesystem. The script uses a single
+directory rename with no copy fallback. After a process interruption, expect
+the pair in exactly one location. If both or neither exist, stop and investigate.
+The drill did not test power-loss durability.
+
+## Drill record
+
+On 2026-12-15, an isolated drill on `fdp-storage` used eight synthetic pairs.
+The planner protected seven recent pairs and identified one 30-day-old pair.
+
+- A recent pair was rejected with exit code 1.
+- The expired pair moved into quarantine. Both payloads passed independent
+  SHA-256 checks and the active inventory contained seven valid pairs.
+- A repeated quarantine request was rejected with exit code 1.
+- Restoration reproduced the original report byte for byte.
+- A separate dry run against the lab inventory still reported four valid
+  active pairs, all retained.
+
+The drill tested filesystem and inventory behavior using synthetic payloads.
+Permanent deletion, grace-period tracking and scheduled retention remain
+outside the current implementation.
