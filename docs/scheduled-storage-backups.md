@@ -62,4 +62,23 @@ sudo journalctl -u fdp-storage-backup.service -n 30 --no-pager
 
 ## Validation record
 
-On 2026-12-14 UTC a manual service start completed at 11:29:28. A deliberate lock conflict failed at 11:36:18. After lock release, systemd retried at 11:41:19 and the pair completed at 11:41:23. The timer was enabled at 11:44:44 with its first trigger due at 23:00 UTC. Scheduled execution and missed-run recovery were pending at that point.
+On 2026-12-14 UTC a manual service start completed at 11:29:28. A deliberate lock conflict failed at 11:36:18. After lock release, systemd retried at 11:41:19 and the pair completed at 11:41:23. The timer was enabled at 11:44:44 with its first trigger due at 23:00 UTC.
+
+### Persistent timer validation
+
+On 2026-12-15, the storage VM started after the scheduled 03:00 Europe/Samara backup window had been missed.
+
+The persistent systemd timer triggered a catch-up execution automatically after startup.
+
+| Event | Time (UTC) |
+|---|---|
+| VM startup | 06:06:44 |
+| Timer trigger | 06:07:58 |
+| Backup service start | 06:09:11 |
+| Backup completion | 06:10:08 |
+
+The coordinated PostgreSQL and MinIO backup completed successfully without retries or manual intervention.
+
+The retention planner subsequently validated all four backup pairs, including the newly created pair.
+
+This drill confirmed missed-run recovery using `Persistent=true`.
