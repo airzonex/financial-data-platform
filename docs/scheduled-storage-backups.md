@@ -50,6 +50,8 @@ See the [combined recovery drill](combined-recovery-drill.md).
 
 The service waits five minutes after a failure before retrying. The start limit allows three starts in a two-hour window, including manual starts. Each attempt has a 30-minute start timeout. Once rate-limited, the service needs another trigger after the window expires or an operator reset.
 
+The backup service sends a Telegram notification when it enters the failed state after exhausting automatic retries. See [Storage backup failure alerts](storage-backup-alerts.md) for configuration, troubleshooting and recovery procedures.
+
 Check the journal first. A lock conflict exits before creating a pair directory. For a running step, verify the worker state before considering recovery. For a changed metadata snapshot, retry during a quiet period. Inspect the pair's postgres.log and minio.log when present.
 
 After resolving the cause, use the following commands for an immediate manual retry if the service has hit its start limit.

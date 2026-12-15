@@ -434,6 +434,10 @@ em to the active inventory.
 
 - [Combined recovery drill](combined-recovery-drill.md) — isolated restoration of PostgreSQL and MinIO backups, cross-system consistency checks and application-level validation.
 
+#### Backup failure alerts
+
+- [Storage backup failure alerts](storage-backup-alerts.md) — Telegram notifications after automatic retries are exhausted.
+
 ## Operational limitations
 
 - Deployment currently uses manual image transfer and DAG copying.
