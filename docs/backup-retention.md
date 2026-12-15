@@ -227,3 +227,34 @@ The planner protected seven recent pairs and identified one 30-day-old pair.
 The drill tested filesystem and inventory behavior using synthetic payloads.
 That VM drill covered reversible operations only. The purge preview drill
 also passed on synthetic backups. Scheduled deletion remains disabled.
+
+### Manual purge and interruption recovery
+
+On 2026-12-15, two additional drills were completed on
+`fdp-storage` using isolated synthetic backup inventories.
+
+The normal purge drill verified that an eligible quarantined
+pair could be permanently removed while preserving seven
+newer valid pairs and producing an audit receipt.
+
+The interruption recovery drill deliberately terminated the
+purge subprocess with SIGKILL after the PostgreSQL backup
+had been removed and before MinIO deletion began.
+
+The drill verified that:
+
+- The persistent deletion journal survived process termination.
+- The MinIO backup remained intact.
+- A recovery request for a different pair was rejected.
+- The interrupted purge completed through `--resume-purge`.
+- The final audit receipt matched the original journal.
+- All seven protected backup pairs remained unchanged.
+
+Both drills passed. A separate read-only inventory check
+confirmed four valid backup pairs on the storage VM.
+
+The drills covered process interruption. Power-loss recovery
+and filesystem failure remain untested.
+
+Permanent deletion requires explicit operator action.
+Automatic purging remains disabled.
