@@ -432,6 +432,8 @@ em to the active inventory.
 
 #### Disaster recovery
 
+For a replacement VM, follow [configuration recovery](configuration-backup-and-restore.md#restore-storage-monitoring-and-alerts) to restore SSH access, rebuild systemd services and reconnect Telegram alerts. Keep scheduled work paused until the restored data and credentials have been checked.
+
 - [Combined recovery drill](combined-recovery-drill.md) — isolated restoration of PostgreSQL and MinIO backups, cross-system consistency checks and application-level validation.
 
 #### Backup failure alerts
@@ -443,6 +445,10 @@ em to the active inventory.
 - [Backup freshness monitoring](backup-freshness.md) — Hourly backup validation through restricted SSH access with Airflow retries and Telegram failure notifications.
 
 ## Operational limitations
+
+The VMs and laptop backup copies share one physical machine. Loss of that machine could destroy all copies. The archives contain credentials and private keys. Anyone with both the Airflow configuration and database dump may be able to decrypt stored connections.
+
+Backup encryption, a copy on a separate physical device and a complete clean-VM recovery drill remain deferred. Component restore tests and the combined PostgreSQL and MinIO drill cover only part of that recovery process.
 
 - Deployment currently uses manual image transfer and DAG copying.
 - A killed process may leave a step marked `running`; safe operator recovery is follow-up work.
