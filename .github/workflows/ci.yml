@@ -152,6 +152,14 @@ jobs:
       - name: Build Docker images
         run: docker compose build
 
+      - name: Prepare Airflow directories
+        run: |
+          mkdir -p airflow/logs airflow/plugins airflow/config
+          sudo chown "$AIRFLOW_UID:0" \
+            airflow/logs airflow/plugins airflow/config
+          sudo chmod 0775 \
+            airflow/logs airflow/plugins airflow/config
+
       - name: Start services
         run: docker compose up -d
 
@@ -219,9 +227,34 @@ jobs:
 
       - name: Check Airflow services
         run: |
-          test "$(docker inspect -f '{{.State.Status}}' financial-airflow-api-server)" = "running"
-          test "$(docker inspect -f '{{.State.Status}}' financial-airflow-scheduler)" = "running"
-          test "$(docker inspect -f '{{.State.Status}}' financial-airflow-dag-processor)" = "running"
+          for container in \
+            financial-airflow-api-server \
+            financial-airflow-scheduler \
+            financial-airflow-dag-processor
+          do
+            status=$(docker inspect -f '{{.State.Status}}' "$container")
+            restarts=$(docker inspect -f '{{.RestartCount}}' "$container")
+
+            echo "$container status=$status restarts=$restarts"
+
+            test "$status" = "running"
+            test "$restarts" -eq 0
+          done
+
+      - name: Show container diagnostics on failure
+        if: failure()
+        run: |
+          docker compose ps -a
+
+          for container in \
+            financial-airflow-api-server \
+            financial-airflow-scheduler \
+            financial-airflow-dag-processor
+          do
+            docker inspect \
+              --format '{{.Name}} status={{.State.Status}} exit={{.State.ExitCode}} restarts={{.RestartCount}}' \
+              "$container" || true
+          done
 
       - name: Show logs on failure
         if: failure()
