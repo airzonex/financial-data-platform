@@ -432,6 +432,8 @@ em to the active inventory.
 
 #### Disaster recovery
 
+Start with the [disaster recovery overview](disaster-recovery.md) to choose a recovery point, restore services in order and verify readiness before resuming the schedule.
+
 For a replacement VM, follow [configuration recovery](configuration-backup-and-restore.md#restore-storage-monitoring-and-alerts) to restore SSH access, rebuild systemd services and reconnect Telegram alerts. Keep scheduled work paused until the restored data and credentials have been checked.
 
 - [Combined recovery drill](combined-recovery-drill.md) — isolated restoration of PostgreSQL and MinIO backups, cross-system consistency checks and application-level validation.
