@@ -6,7 +6,7 @@ Configuration backups complement the PostgreSQL, MinIO and Airflow backups.
 
 | VM | Included paths |
 |---|---|
-| Storage | `~/fdp/deploy/storage`, `~/fdp/postgres` |
+| Storage | `~/fdp/deploy/storage`, `~/fdp/postgres`, `~/.ssh/authorized_keys` |
 | ETL | `~/fdp/config`, `~/fdp/bin`, `~/.ssh/authorized_keys` |
 
 The archives contain credentials. They are compressed, not encrypted. Keep them outside Git and restrict access.
@@ -100,6 +100,7 @@ For storage, compare these extracted paths against their live equivalents:
 
 - `fdp/deploy/storage`
 - `fdp/postgres`
+- `.ssh/authorized_keys` for storage backups created with the updated script
 
 For ETL, compare:
 
@@ -163,6 +164,39 @@ The authorized-keys file is backed up, but system SSH configuration, sudo rules 
 
 If a replacement VM has a new SSH host key, verify its fingerprint before updating Airflow's `known_hosts`.
 
+### Restore storage monitoring and alerts
+
+Keep ingestion paused and the backup timer disabled while restoring data. Use a trusted Git revision that matches the deployment. The installed system files live outside the configuration archives.
+
+1. Restore the storage deployment and verify the PostgreSQL and MinIO pair using the [combined recovery drill](combined-recovery-drill.md). Check that the service account can run the backup commands with non-interactive sudo.
+2. Review the archived storage `authorized_keys` before merging entries into the replacement account. Preserve administrator access. Check the monitor key against Airflow's `storage_monitor.pub` and preserve the forced command and source address restriction. Review the address if the Airflow VM has changed.
+3. Restore the [Airflow database and configuration](airflow-backup-and-restore.md) together. Verify the Fernet key, monitor connection, `config/ssh/storage_monitor`, `storage_known_hosts`, monitor DAG and alert helper. Verify any replacement storage host key through the VM console before updating trust. Restore `deploy/airflow/backup-airflow.sh` from Git.
+4. Follow [scheduled backups](scheduled-storage-backups.md) to install the backup service and timer. Defer enabling the timer until the manual check below succeeds.
+5. Follow [storage backup alerts](storage-backup-alerts.md) to reinstall the Python helper, alert service template and backup service drop-in. On a replacement host, run `sudo bash configure-telegram.sh` from the storage deployment directory. Enter the current bot token and numeric chat ID from a separate trusted record. The archive excludes `/etc/fdp/telegram`. The script refuses to overwrite an existing credential. Keep the directory and file owned by root with modes `0700` and `0600` respectively.
+6. Verify test delivery to the intended chat before enabling failure alerts. If the bot token changes, update every consumer of that bot, including Airflow's `fdp_telegram` connection if shared.
+
+On the replacement storage VM, confirm the service configuration and run a manual backup after the restored data is ready.
+
+```bash
+(
+  set -e
+  sudo systemctl daemon-reload
+  systemctl show fdp-storage-backup.service -p OnFailure -p RestartMode
+  sudo systemctl start fdp-storage-backup.service
+  sudo journalctl -u fdp-storage-backup.service -n 15 --no-pager
+  python3 -B ~/fdp/deploy/storage/backup_freshness.py
+)
+```
+
+Check for `OnFailure=fdp-storage-alert@failure.service`, `RestartMode=direct` and a new `BACKUP_PAIR_COMPLETED` entry. Confirm that `BACKUP_FRESH` identifies that pair. Enable the timer only on the designated active storage VM. A persistent timer may trigger immediately after a missed schedule.
+
+```bash
+sudo systemctl enable --now fdp-storage-backup.timer
+systemctl list-timers fdp-storage-backup.timer
+```
+
+Run the [Airflow freshness check](backup-freshness.md) and confirm that it reports the expected pair over SSH.
+
 ## Verified on 2026-12-11
 
 Manual configuration backups:
@@ -180,6 +214,20 @@ Reusable scripts subsequently created:
 Both completed successfully, had no `INCOMPLETE` marker, and passed checksum verification after transfer to the laptop.
 
 Fresh-instance service recovery and access recreation have not yet been tested.
+
+## Configuration checks on 2026-12-15
+
+| Host | Verified backup |
+|---|---|
+| Storage | `storage-20261215T154017Z-UmlKEa` |
+| ETL | `etl-20261215T154038Z-mP4dN2` |
+| Airflow | `airflow-20261215T154024Z-vasl8t` |
+
+All three configuration archives passed `tar --compare` against their source files. The laptop copies passed SHA-256 verification for all three archives and the Airflow database dump. Each of these four files had mode `0600`.
+
+The storage archive included the SSH authorization file. The Airflow archive included the monitoring key pair, storage host trust file, monitor DAG and alert helper. The installed storage systemd units and alert helper matched Git at `e171f04`. The audit did not verify recovery of the root-only Telegram credential.
+
+These checks cover archived entries. A complete rebuild of all three VMs remains untested.
 
 ## Related procedures
 
