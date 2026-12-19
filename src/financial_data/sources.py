@@ -5,6 +5,7 @@ from datetime import date
 import httpx
 
 from financial_data.datasets import (
+    RGBI_CONFIG,
     DateStrategy,
     MoexDatasetConfig,
     PaginationStrategy,
@@ -99,12 +100,13 @@ class MoexClient:
 
     def _request(
         self,
+        url: str,
         params: dict[str, str | int],
     ) -> MoexPage:
         for attempt in range(1, 4):
             try:
                 response = self.http_client.get(
-                    self.base_url,
+                    url,
                     params=params,
                 )
 
@@ -130,17 +132,39 @@ class MoexClient:
             "Unreachable: retry loop exited without return or raise"
         )
 
+    def fetch_page(
+        self,
+        config: MoexDatasetConfig,
+        *,
+        request_date: date | None = None,
+        start: int = 0,
+        limit: int | None = None,
+    ) -> MoexPage:
+        params = self._build_params(
+            config,
+            request_date=request_date,
+            start=start,
+            limit=limit,
+        )
+
+        return self._request(
+            url=config.url,
+            params=params,
+        )
+
     def fetch_rgbi_page(
         self,
         start: int = 0,
         limit: int | None = None,
     ) -> MoexPage:
-        params: dict[str, str | int] = {
-            "from": self.date_start.isoformat(),
-            "start": start,
-        }
+        params = self._build_params(
+            RGBI_CONFIG,
+            request_date=self.date_start,
+            start=start,
+            limit=limit,
+        )
 
-        if limit is not None:
-            params["limit"] = limit
-
-        return self._request(params)
+        return self._request(
+            url=self.base_url,
+            params=params,
+        )
