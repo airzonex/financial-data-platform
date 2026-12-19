@@ -44,6 +44,39 @@ class MoexClient:
         self.date_start = date_start
         self.http_client = http_client
 
+    def _request(
+        self,
+        params: dict[str, str | int],
+    ) -> MoexPage:
+        for attempt in range(1, 4):
+            try:
+                response = self.http_client.get(
+                    self.base_url,
+                    params=params,
+                )
+
+                response.raise_for_status()
+
+                return MoexPage(
+                    raw=response.content,
+                    data=response.json(),
+                )
+
+            except (
+                httpx.RemoteProtocolError,
+                httpx.ConnectError,
+                httpx.ReadTimeout,
+                httpx.ConnectTimeout,
+            ):
+                if attempt == 3:
+                    raise
+
+                time.sleep(2 ** (attempt - 1))
+
+        raise RuntimeError(
+            "Unreachable: retry loop exited without return or raise"
+        )
+
     def fetch_rgbi_page(
         self,
         start: int = 0,
@@ -57,26 +90,4 @@ class MoexClient:
         if limit is not None:
             params["limit"] = limit
 
-        for attempt in range(1, 4):
-            try:
-                response = self.http_client.get(
-                    self.base_url,
-                    params=params
-                )
-
-                response.raise_for_status()
-
-                return MoexPage(raw=response.content, data=response.json())
-
-            except (
-                httpx.RemoteProtocolError,
-                httpx.ConnectError,
-                httpx.ReadTimeout,
-                httpx.ConnectTimeout
-            ):
-                if attempt == 3:
-                    raise
-
-                time.sleep(2 ** (attempt - 1))
-
-        raise RuntimeError("Unreachable: retry loop exited without return or raise")
+        return self._request(params)
