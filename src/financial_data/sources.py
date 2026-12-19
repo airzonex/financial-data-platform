@@ -4,6 +4,12 @@ from datetime import date
 
 import httpx
 
+from financial_data.datasets import (
+    DateStrategy,
+    MoexDatasetConfig,
+    PaginationStrategy,
+)
+
 CBR_DATE_FORMAT = '%d.%m.%Y'
 
 class CbrClient:
@@ -43,6 +49,53 @@ class MoexClient:
         self.base_url = base_url
         self.date_start = date_start
         self.http_client = http_client
+
+    @staticmethod
+    def _build_params(
+        config: MoexDatasetConfig,
+        *,
+        request_date: date | None = None,
+        start: int = 0,
+        limit: int | None = None,
+    ) -> dict[str, str | int]:
+        params: dict[str, str | int] = {}
+
+        if start < 0:
+            raise ValueError("Start must be non-negative")
+
+        if limit is not None and limit <= 0:
+            raise ValueError("Limit must be positive")
+
+        if config.date_strategy is DateStrategy.NONE:
+            if request_date is not None:
+                raise ValueError("Dataset does not support a request date")
+        else:
+            if request_date is None:
+                raise ValueError("Dataset requires a request date")
+
+            if config.date_strategy is DateStrategy.FROM:
+                params["from"] = request_date.isoformat()
+            elif config.date_strategy is DateStrategy.DAILY:
+                params["date"] = request_date.isoformat()
+            else:
+                raise ValueError("Unsupported date strategy")
+
+        if config.pagination_strategy is PaginationStrategy.CURSOR:
+            params["start"] = start
+
+            if limit is not None:
+                params["limit"] = limit
+
+        elif config.pagination_strategy is PaginationStrategy.NONE:
+            if start != 0 or limit is not None:
+                raise ValueError("Dataset does not support pagination")
+
+            params["iss.only"] = config.response_block
+
+        else:
+            raise ValueError("Unsupported pagination strategy")
+
+        return params
 
     def _request(
         self,
