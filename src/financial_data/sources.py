@@ -43,13 +43,14 @@ class MoexClient:
 
     def __init__(
         self,
-        base_url: str,
-        date_start: date,
-        http_client: httpx.Client
+        *,
+        http_client: httpx.Client,
+        base_url: str | None = None,
+        date_start: date | None = None,
     ) -> None:
+        self.http_client = http_client
         self.base_url = base_url
         self.date_start = date_start
-        self.http_client = http_client
 
     @staticmethod
     def _build_params(
@@ -157,6 +158,11 @@ class MoexClient:
         start: int = 0,
         limit: int | None = None,
     ) -> MoexPage:
+        if self.base_url is None or self.date_start is None:
+            raise ValueError(
+                "fetch_rgbi_page requires base_url and date_start"
+            )
+
         params = self._build_params(
             RGBI_CONFIG,
             request_date=self.date_start,
