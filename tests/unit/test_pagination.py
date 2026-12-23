@@ -1,6 +1,15 @@
 import pytest
 
-from financial_data.pagination import MoexCursor
+from financial_data.datasets import (
+    MOEX_SECURITIES_CONFIG,
+    MOEX_SHARES_DAILY_CONFIG,
+    RGBI_CONFIG,
+    MoexDatasetConfig,
+)
+from financial_data.pagination import (
+    MoexCursor,
+    validate_response_block,
+)
 
 
 @pytest.mark.parametrize(
@@ -308,3 +317,283 @@ def test_cursor_rejects_offset_mismatch(
             response_block="history",
             expected_start=expected_start,
         )
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        pytest.param(RGBI_CONFIG, id="rgbi"),
+        pytest.param(MOEX_SECURITIES_CONFIG, id="securities"),
+        pytest.param(MOEX_SHARES_DAILY_CONFIG, id="shares-daily"),
+    ],
+)
+def test_validate_response_block(
+    config: MoexDatasetConfig,
+) -> None:
+    columns = sorted(config.required_columns)
+    rows = [[None] * len(columns)]
+
+    response = {
+        config.response_block: {
+            "columns": columns,
+            "data": rows,
+        }
+    }
+
+    actual_columns, actual_rows = validate_response_block(
+        response,
+        config,
+    )
+
+    assert actual_columns == columns
+    assert actual_rows == rows
+
+
+def test_validate_response_accepts_extra_columns() -> None:
+    columns = ["TRADEDATE", "CLOSE", "CURRENCYID", "EXTRA"]
+    rows = [["2026-12-17", 120.5, "SUR", 42]]
+
+    response = {
+        "history": {
+            "columns": columns,
+            "data": rows,
+        }
+    }
+
+    actual_columns, actual_rows = validate_response_block(
+        response,
+        RGBI_CONFIG,
+    )
+
+    assert actual_columns == columns
+    assert actual_rows == rows
+
+
+def test_validate_response_accepts_reordered_columns() -> None:
+    columns = ["CURRENCYID", "CLOSE", "TRADEDATE"]
+    rows = [["SUR", 120.5, "2026-12-17"]]
+
+    response = {
+        "history": {
+            "columns": columns,
+            "data": rows,
+        }
+    }
+
+    actual_columns, actual_rows = validate_response_block(
+        response,
+        RGBI_CONFIG,
+    )
+
+    assert actual_columns == columns
+    assert actual_rows == rows
+
+
+def test_validate_response_accepts_empty_rows() -> None:
+    columns = ["TRADEDATE", "CLOSE", "CURRENCYID"]
+
+    response = {
+        "history": {
+            "columns": columns,
+            "data": [],
+        }
+    }
+
+    actual_columns, actual_rows = validate_response_block(
+        response,
+        RGBI_CONFIG,
+    )
+
+    assert actual_columns == columns
+    assert actual_rows == []
+
+
+@pytest.mark.parametrize(
+    ("response", "error_type", "message"),
+    [
+        pytest.param(
+            None,
+            TypeError,
+            "Expected MOEX response as a dictionary",
+            id="null-response",
+        ),
+        pytest.param(
+            [],
+            TypeError,
+            "Expected MOEX response as a dictionary",
+            id="response-is-list",
+        ),
+        pytest.param(
+            {},
+            ValueError,
+            "Missing MOEX response block",
+            id="missing-block",
+        ),
+        pytest.param(
+            {"history": None},
+            TypeError,
+            "Expected MOEX history as a dictionary",
+            id="null-block",
+        ),
+        pytest.param(
+            {"history": []},
+            TypeError,
+            "Expected MOEX history as a dictionary",
+            id="block-is-list",
+        ),
+        pytest.param(
+            {"history": {}},
+            TypeError,
+            r"Expected MOEX history\.columns as a list",
+            id="missing-columns",
+        ),
+    ],
+)
+def test_validate_response_rejects_malformed_block(
+    response: object,
+    error_type: type[Exception],
+    message: str,
+) -> None:
+    with pytest.raises(error_type, match=message):
+        validate_response_block(response, RGBI_CONFIG)
+
+
+@pytest.mark.parametrize(
+    ("columns", "error_type", "message"),
+    [
+        pytest.param(
+            None,
+            TypeError,
+            r"Expected MOEX history\.columns as a list",
+            id="null-columns",
+        ),
+        pytest.param(
+            "TRADEDATE",
+            TypeError,
+            r"Expected MOEX history\.columns as a list",
+            id="columns-as-string",
+        ),
+        pytest.param(
+            [],
+            ValueError,
+            "Missing required MOEX columns",
+            id="empty-columns",
+        ),
+        pytest.param(
+            ["TRADEDATE", "CLOSE"],
+            ValueError,
+            "Missing required MOEX columns",
+            id="missing-required-column",
+        ),
+        pytest.param(
+            ["TRADEDATE", "CLOSE", "CURRENCYID", "CLOSE"],
+            ValueError,
+            "Duplicate MOEX column names",
+            id="duplicate-column",
+        ),
+        pytest.param(
+            ["TRADEDATE", "CLOSE", "CURRENCYID", None],
+            ValueError,
+            "Invalid MOEX column name",
+            id="null-column-name",
+        ),
+        pytest.param(
+            ["TRADEDATE", "CLOSE", "CURRENCYID", ""],
+            ValueError,
+            "Invalid MOEX column name",
+            id="empty-column-name",
+        ),
+        pytest.param(
+            ["TRADEDATE", "CLOSE", "CURRENCYID", "   "],
+            ValueError,
+            "Invalid MOEX column name",
+            id="whitespace-column-name",
+        ),
+        pytest.param(
+            ["TRADEDATE", "CLOSE", "CURRENCYID", 42],
+            ValueError,
+            "Invalid MOEX column name",
+            id="numeric-column-name",
+        ),
+    ],
+)
+def test_validate_response_rejects_invalid_columns(
+    columns: object,
+    error_type: type[Exception],
+    message: str,
+) -> None:
+    response = {
+        "history": {
+            "columns": columns,
+            "data": [],
+        }
+    }
+
+    with pytest.raises(error_type, match=message):
+        validate_response_block(response, RGBI_CONFIG)
+
+
+@pytest.mark.parametrize(
+    ("rows", "error_type", "message"),
+    [
+        pytest.param(
+            None,
+            TypeError,
+            r"Expected MOEX history\.data as a list",
+            id="null-data",
+        ),
+        pytest.param(
+            {},
+            TypeError,
+            r"Expected MOEX history\.data as a list",
+            id="data-as-dictionary",
+        ),
+        pytest.param(
+            [None],
+            TypeError,
+            "Expected MOEX row 0 as a list",
+            id="null-row",
+        ),
+        pytest.param(
+            [{"CLOSE": 120.5}],
+            TypeError,
+            "Expected MOEX row 0 as a list",
+            id="row-as-dictionary",
+        ),
+        pytest.param(
+            [["2026-12-17", 120.5]],
+            ValueError,
+            "MOEX row 0 does not match column count",
+            id="too-few-values",
+        ),
+        pytest.param(
+            [["2026-12-17", 120.5, "SUR", 42]],
+            ValueError,
+            "MOEX row 0 does not match column count",
+            id="too-many-values",
+        ),
+        pytest.param(
+            [
+                ["2026-12-17", 120.5, "SUR"],
+                ["2026-12-18", 121.2],
+            ],
+            ValueError,
+            "MOEX row 1 does not match column count",
+            id="invalid-second-row",
+        ),
+    ],
+)
+def test_validate_response_rejects_invalid_rows(
+    rows: object,
+    error_type: type[Exception],
+    message: str,
+) -> None:
+    response = {
+        "history": {
+            "columns": ["TRADEDATE", "CLOSE", "CURRENCYID"],
+            "data": rows,
+        }
+    }
+
+    with pytest.raises(error_type, match=message):
+        validate_response_block(response, RGBI_CONFIG)

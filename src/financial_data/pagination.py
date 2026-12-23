@@ -1,6 +1,8 @@
 from dataclasses import dataclass
 from typing import Self
 
+from financial_data.datasets import MoexDatasetConfig
+
 
 @dataclass(frozen=True, slots=True)
 class MoexCursor:
@@ -96,3 +98,58 @@ class MoexCursor:
             return None
 
         return offset
+
+
+def validate_response_block(
+    response: object,
+    config: MoexDatasetConfig,
+ ) -> tuple[list[str], list[list[object]]]:
+    if not isinstance(response, dict):
+        raise TypeError("Expected MOEX response as a dictionary")
+
+    block_name = config.response_block
+
+    if block_name not in response:
+        raise ValueError(f"Missing MOEX response block: {block_name}")
+
+    block = response[block_name]
+
+    if not isinstance(block, dict):
+        raise TypeError(f"Expected MOEX {block_name} as a dictionary")
+
+    columns = block.get("columns")
+    rows = block.get("data")
+
+    if not isinstance(columns, list):
+        raise TypeError(f"Expected MOEX {block_name}.columns as a list")
+
+    if not all(
+        isinstance(column, str) and column.strip()
+        for column in columns
+    ):
+        raise ValueError("Invalid MOEX column name")
+
+    if len(columns) != len(set(columns)):
+        raise ValueError("Duplicate MOEX column names")
+
+    missing = config.required_columns.difference(columns)
+
+    if missing:
+        raise ValueError(
+            f"Missing required MOEX columns: {sorted(missing)}"
+        )
+
+    if not isinstance(rows, list):
+        raise TypeError(f"Expected MOEX {block_name}.data as a list")
+
+    for index, row in enumerate(rows):
+        if not isinstance(row, list):
+            raise TypeError(f"Expected MOEX row {index} as a list")
+
+        if len(row) != len(columns):
+            raise ValueError(
+                f"MOEX row {index} does not match column count: "
+                f"expected {len(columns)}, got {len(row)}"
+            )
+
+    return columns, rows
