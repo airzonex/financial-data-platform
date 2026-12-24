@@ -1,3 +1,6 @@
+from dataclasses import replace
+from datetime import date
+
 import pytest
 
 from financial_data.datasets import (
@@ -9,6 +12,7 @@ from financial_data.datasets import (
 from financial_data.pagination import (
     MoexCursor,
     validate_response_block,
+    validate_trade_dates,
 )
 
 
@@ -597,3 +601,263 @@ def test_validate_response_rejects_invalid_rows(
 
     with pytest.raises(error_type, match=message):
         validate_response_block(response, RGBI_CONFIG)
+
+
+@pytest.mark.parametrize(
+    ("config", "request_date", "trade_dates"),
+    [
+        pytest.param(
+            RGBI_CONFIG,
+            date(2026, 12, 14),
+            ["2026-12-14"],
+            id="from-exact-start",
+        ),
+        pytest.param(
+            RGBI_CONFIG,
+            date(2026, 12, 14),
+            ["2026-12-15", "2026-12-16"],
+            id="from-later-dates",
+        ),
+        pytest.param(
+            RGBI_CONFIG,
+            date(2026, 12, 14),
+            ["2026-12-14", "2026-12-15", "2026-12-16"],
+            id="from-multiple-dates",
+        ),
+        pytest.param(
+            MOEX_SHARES_DAILY_CONFIG,
+            date(2026, 12, 17),
+            ["2026-12-17", "2026-12-17"],
+            id="daily-same-date",
+        ),
+        pytest.param(
+            RGBI_CONFIG,
+            date(2026, 12, 14),
+            [],
+            id="from-empty-response",
+        ),
+        pytest.param(
+            MOEX_SHARES_DAILY_CONFIG,
+            date(2026, 12, 13),
+            [],
+            id="daily-empty-response",
+        ),
+    ],
+)
+def test_validate_trade_dates_accepts_valid_dates(
+    config: MoexDatasetConfig,
+    request_date: date,
+    trade_dates: list[str],
+) -> None:
+    columns = ["SECID", "TRADEDATE"]
+
+    rows: list[list[object]] = [
+        ["TEST", value] for value in trade_dates
+    ]
+
+    validate_trade_dates(
+        columns,
+        rows,
+        config,
+        request_date=request_date,
+    )
+
+
+@pytest.mark.parametrize(
+    ("config", "trade_dates", "message"),
+    [
+        pytest.param(
+            RGBI_CONFIG,
+            ["2026-12-16"],
+            "TRADEDATE precedes requested start",
+            id="from-earlier-date",
+        ),
+        pytest.param(
+            RGBI_CONFIG,
+            ["2026-12-17", "2026-12-16"],
+            "TRADEDATE precedes requested start in row 1",
+            id="from-invalid-second-row",
+        ),
+        pytest.param(
+            MOEX_SHARES_DAILY_CONFIG,
+            ["2026-12-16"],
+            "Unexpected TRADEDATE",
+            id="daily-earlier-date",
+        ),
+        pytest.param(
+            MOEX_SHARES_DAILY_CONFIG,
+            ["2026-12-18"],
+            "Unexpected TRADEDATE",
+            id="daily-later-date",
+        ),
+        pytest.param(
+            MOEX_SHARES_DAILY_CONFIG,
+            ["2026-12-17", "2026-12-18"],
+            "Unexpected TRADEDATE in row 1",
+            id="daily-mixed-dates",
+        ),
+    ],
+)
+def test_validate_trade_dates_rejects_unexpected_dates(
+    config: MoexDatasetConfig,
+    trade_dates: list[str],
+    message: str,
+) -> None:
+    columns = ["SECID", "TRADEDATE"]
+
+    rows: list[list[object]] = [
+        ["TEST", value] for value in trade_dates
+    ]
+
+    with pytest.raises(ValueError, match=message):
+        validate_trade_dates(
+            columns,
+            rows,
+            config,
+            request_date=date(2026, 12, 17),
+        )
+
+
+@pytest.mark.parametrize(
+    ("value", "error_type", "message"),
+    [
+        pytest.param(
+            None,
+            TypeError,
+            "Expected TRADEDATE as a string",
+            id="null-date",
+        ),
+        pytest.param(
+            20261217,
+            TypeError,
+            "Expected TRADEDATE as a string",
+            id="integer-date",
+        ),
+        pytest.param(
+            True,
+            TypeError,
+            "Expected TRADEDATE as a string",
+            id="boolean-date",
+        ),
+        pytest.param(
+            "",
+            ValueError,
+            "Invalid TRADEDATE",
+            id="empty-date",
+        ),
+        pytest.param(
+            "invalid",
+            ValueError,
+            "Invalid TRADEDATE",
+            id="invalid-string",
+        ),
+        pytest.param(
+            "2026-02-30",
+            ValueError,
+            "Invalid TRADEDATE",
+            id="impossible-date",
+        ),
+        pytest.param(
+            "17.12.2026",
+            ValueError,
+            "Invalid TRADEDATE",
+            id="incorrect-format",
+        ),
+        pytest.param(
+            "20261217",
+            ValueError,
+            "Invalid TRADEDATE format",
+            id="compact-iso-date",
+        ),
+        pytest.param(
+            "2026-12-17T10:00:00",
+            ValueError,
+            "Invalid TRADEDATE",
+            id="timestamp",
+        ),
+    ],
+)
+def test_validate_trade_dates_rejects_malformed_dates(
+    value: object,
+    error_type: type[Exception],
+    message: str,
+) -> None:
+    with pytest.raises(error_type, match=message):
+        validate_trade_dates(
+            ["TRADEDATE"],
+            [[value]],
+            MOEX_SHARES_DAILY_CONFIG,
+            request_date=date(2026, 12, 17),
+        )
+
+
+def test_snapshot_skips_trade_date_validation() -> None:
+    validate_trade_dates(
+        ["SECID", "BOARDID"],
+        [["SBER", "TQBR"]],
+        MOEX_SECURITIES_CONFIG,
+        request_date=None,
+    )
+
+
+def test_snapshot_rejects_request_date() -> None:
+    with pytest.raises(
+        ValueError,
+        match="Dataset does not support a request date",
+    ):
+        validate_trade_dates(
+            ["SECID", "BOARDID"],
+            [["SBER", "TQBR"]],
+            MOEX_SECURITIES_CONFIG,
+            request_date=date(2026, 12, 17),
+        )
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        pytest.param(RGBI_CONFIG, id="rgbi"),
+        pytest.param(MOEX_SHARES_DAILY_CONFIG, id="shares-daily"),
+    ],
+)
+def test_trade_dates_require_request_date(
+    config: MoexDatasetConfig,
+) -> None:
+    with pytest.raises(ValueError, match="Dataset requires a request date"):
+        validate_trade_dates(
+            ["TRADEDATE"],
+            [],
+            config,
+            request_date=None,
+        )
+
+
+def test_trade_dates_require_tradedate_column() -> None:
+    with pytest.raises(ValueError, match="Missing TRADEDATE column"):
+        validate_trade_dates(
+            ["SECID", "CLOSE"],
+            [["SBER", 320.5]],
+            MOEX_SHARES_DAILY_CONFIG,
+            request_date=date(2026, 12, 17),
+        )
+
+
+@pytest.mark.parametrize(
+    "strategy",
+    ["none", "from", "daily", "unknown"],
+)
+def test_trade_dates_reject_invalid_strategy(
+    strategy: str,
+) -> None:
+    config = replace(
+        RGBI_CONFIG,
+        date_strategy=strategy,  # type: ignore[arg-type]
+    )
+
+    with pytest.raises(ValueError, match="Unsupported date strategy"):
+        validate_trade_dates(
+            ["TRADEDATE"],
+            [],
+            config,
+            request_date=None,
+        )

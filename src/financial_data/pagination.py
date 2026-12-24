@@ -1,7 +1,8 @@
 from dataclasses import dataclass
+from datetime import date
 from typing import Self
 
-from financial_data.datasets import MoexDatasetConfig
+from financial_data.datasets import DateStrategy, MoexDatasetConfig
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,3 +154,61 @@ def validate_response_block(
             )
 
     return columns, rows
+
+
+def validate_trade_dates(
+    columns: list[str],
+    rows: list[list[object]],
+    config: MoexDatasetConfig,
+    *,
+    request_date: date | None,
+) -> None:
+    strategy = config.date_strategy
+
+    if strategy is DateStrategy.NONE:
+        if request_date is not None:
+            raise ValueError("Dataset does not support a request date")
+        return
+
+    if strategy is not DateStrategy.FROM and strategy is not DateStrategy.DAILY:
+        raise ValueError(f"Unsupported date strategy: {strategy!r}")
+
+    if request_date is None:
+        raise ValueError("Dataset requires a request date")
+
+    if "TRADEDATE" not in columns:
+        raise ValueError("Missing TRADEDATE column")
+
+    date_index = columns.index("TRADEDATE")
+
+    for index, row in enumerate(rows):
+        value = row[date_index]
+
+        if not isinstance(value, str):
+            raise TypeError(
+                f"Expected TRADEDATE as a string in row {index}"
+            )
+
+        try:
+            trade_date = date.fromisoformat(value)
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid TRADEDATE in row {index}: {value!r}"
+            ) from exc
+
+        if trade_date.isoformat() != value:
+            raise ValueError(
+                f"Invalid TRADEDATE format in row {index}: {value!r}"
+            )
+
+        if strategy is DateStrategy.FROM and trade_date < request_date:
+            raise ValueError(
+                f"TRADEDATE precedes requested start in row {index}: "
+                f"{trade_date} < {request_date}"
+            )
+
+        elif strategy is DateStrategy.DAILY and trade_date != request_date:
+            raise ValueError(
+                f"Unexpected TRADEDATE in row {index}: "
+                f"expected {request_date}, got {trade_date}"
+            )
