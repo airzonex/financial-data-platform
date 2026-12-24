@@ -100,6 +100,13 @@ class MoexCursor:
 
         return offset
 
+    def validate_row_count(self, actual_rows: int) -> None:
+        if actual_rows != self.expected_rows:
+            raise ValueError(
+                f"Unexpected MOEX page row count at offset {self.index}: "
+                f"expected {self.expected_rows}, got {actual_rows}"
+            )
+
 
 def validate_response_block(
     response: object,

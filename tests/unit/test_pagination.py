@@ -861,3 +861,55 @@ def test_trade_dates_reject_invalid_strategy(
             config,
             request_date=None,
         )
+
+
+@pytest.mark.parametrize(
+    ("index", "total", "page_size", "actual_rows"),
+    [
+        pytest.param(0, 513, 100, 100, id="first-page"),
+        pytest.param(200, 513, 100, 100, id="middle-page"),
+        pytest.param(500, 513, 100, 13, id="partial-last-page"),
+        pytest.param(400, 500, 100, 100, id="exact-last-page"),
+        pytest.param(0, 50, 100, 50, id="single-page"),
+        pytest.param(0, 1, 100, 1, id="single-record"),
+        pytest.param(0, 0, 100, 0, id="empty-result"),
+    ],
+)
+def test_cursor_accepts_expected_row_count(
+    index: int,
+    total: int,
+    page_size: int,
+    actual_rows: int,
+) -> None:
+    cursor = MoexCursor(index, total, page_size)
+
+    cursor.validate_row_count(actual_rows)
+
+
+@pytest.mark.parametrize(
+    ("index", "total", "page_size", "actual_rows"),
+    [
+        pytest.param(0, 513, 100, 99, id="incomplete-first-page"),
+        pytest.param(200, 513, 100, 75, id="incomplete-middle-page"),
+        pytest.param(200, 513, 100, 0, id="empty-middle-page"),
+        pytest.param(0, 513, 100, 101, id="oversized-page"),
+        pytest.param(500, 513, 100, 12, id="incomplete-last-page"),
+        pytest.param(500, 513, 100, 14, id="oversized-last-page"),
+        pytest.param(0, 50, 100, 49, id="incomplete-single-page"),
+        pytest.param(0, 0, 100, 1, id="unexpected-record"),
+        pytest.param(0, 1, 100, 0, id="missing-single-record"),
+    ],
+)
+def test_cursor_rejects_unexpected_row_count(
+    index: int,
+    total: int,
+    page_size: int,
+    actual_rows: int,
+) -> None:
+    cursor = MoexCursor(index, total, page_size)
+
+    with pytest.raises(
+        ValueError,
+        match="Unexpected MOEX page row count",
+    ):
+        cursor.validate_row_count(actual_rows)
