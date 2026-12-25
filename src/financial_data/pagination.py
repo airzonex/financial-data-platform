@@ -1,8 +1,15 @@
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import date
 from typing import Self
 
-from financial_data.datasets import DateStrategy, MoexDatasetConfig
+from financial_data.datasets import (
+    DateStrategy,
+    LoadStrategy,
+    MoexDatasetConfig,
+    PaginationStrategy,
+)
+from financial_data.sources import MoexClient, MoexPage
 
 
 @dataclass(frozen=True, slots=True)
@@ -219,3 +226,102 @@ def validate_trade_dates(
                 f"Unexpected TRADEDATE in row {index}: "
                 f"expected {request_date}, got {trade_date}"
             )
+
+
+class MoexPaginator:
+    def __init__(
+        self,
+        client: MoexClient,
+        config: MoexDatasetConfig,
+    ) -> None:
+        self.client = client
+        self.config = config
+
+    @staticmethod
+    def _validate_cursor_consistency(
+        first: MoexCursor,
+        current: MoexCursor,
+    ) -> None:
+        if current.total != first.total:
+            raise ValueError(
+                f"MOEX total changed during pagination: "
+                f"expected {first.total}, got {current.total}"
+            )
+
+        if current.page_size != first.page_size:
+            raise ValueError(
+                f"MOEX page size changed during pagination: "
+                f"expected {first.page_size}, got {current.page_size}"
+            )
+
+    def iter_pages(
+        self,
+        *,
+        request_date: date | None = None,
+    ) -> Iterator[MoexPage]:
+        start = 0
+        first_cursor: MoexCursor | None = None
+
+        while True:
+            page = self.client.fetch_page(
+                self.config,
+                request_date=request_date,
+                start=start,
+            )
+
+            columns, rows = validate_response_block(
+                page.data,
+                self.config,
+            )
+
+            validate_trade_dates(
+                columns,
+                rows,
+                self.config,
+                request_date=request_date,
+            )
+
+            if self.config.pagination_strategy is PaginationStrategy.NONE:
+                cursor_name = f"{self.config.response_block}.cursor"
+
+                if cursor_name in page.data:
+                    raise ValueError(
+                        f"Unexpected cursor for unpaginated dataset: "
+                        f"{self.config.name}"
+                    )
+
+                if self.config.load_strategy is LoadStrategy.SNAPSHOT and not rows:
+                    raise ValueError(
+                        f"Empty MOEX snapshot: {self.config.name}"
+                    )
+
+                yield page
+                return
+
+            if self.config.pagination_strategy is not PaginationStrategy.CURSOR:
+                raise ValueError("Unsupported pagination strategy")
+
+            cursor = MoexCursor.from_response(
+                page.data,
+                response_block=self.config.response_block,
+                expected_start=start,
+            )
+
+            cursor.validate_row_count(len(rows))
+
+            if first_cursor is None:
+                first_cursor = cursor
+            else:
+                self._validate_cursor_consistency(
+                    first_cursor,
+                    cursor,
+                )
+
+            yield page
+
+            next_start = cursor.next_start
+
+            if next_start is None:
+                return
+
+            start = next_start
